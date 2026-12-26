@@ -154,9 +154,9 @@ namespace HexDesk
                 if (dock && bottom-height < cy+.427*pitch) return result;
                 bool corners = regular && margin > .455f*pitch && cy-.695f*pitch >= 2 && cy+.76f*pitch < h-2;
                 bool approximate = (scene.Status ?? "").Contains("近似");
-                var notices = References(cards, stats, approximate);
+                var notices = partial ? new Dictionary<int,string>() : References(cards, stats, approximate);
                 if (partial)
-                    foreach (var card in cards) notices[card.Id] = "仅识别两张";
+                    foreach (var card in cards) notices[card.Id] = cards.Length==3 ? "仅识别三张" : "仅识别两张";
                 bool showLink = regular && pitch >= 230 && cy-.625f*pitch >= 2;
                 var links = new Dictionary<int, string>();
                 if (showLink)
@@ -564,7 +564,14 @@ namespace HexDesk
             PresentCore(bounds,null,0,0,null);
         }
 
-        private void PresentCore(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned)
+        internal void AwaitHero(Rectangle bounds,Scene scene,int hits)
+        {
+            feed=null;
+            if(scene==null) {Clear();return;}
+            PresentCore(bounds,scene,0,0,null,hits);
+        }
+
+        private void PresentCore(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned,int? hits=null)
         {
             if (IsDisposed || Disposing) return;
             if (screenBounds.Width < 480 || screenBounds.Height < 270 ||
@@ -587,7 +594,8 @@ namespace HexDesk
                     return;
                 }
                 uint dpi = GetDpiForWindow(Handle);
-                strips = scene==null ? OverlayLayout.RefreshNotice(screenBounds.Size,dpi) :
+                strips = hits.HasValue ? OverlayLayout.PendingIdentity(screenBounds.Size,scene,hits.Value) :
+                    scene==null ? OverlayLayout.RefreshNotice(screenBounds.Size,dpi) :
                     OverlayLayout.Plan(screenBounds.Size, dpi, scene, heroId, round, owned,feed);
                 if (dpi == 0 || strips.Count == 0 || Bounds != screenBounds) { Clear(); return; }
                 if (!Visible) Show();

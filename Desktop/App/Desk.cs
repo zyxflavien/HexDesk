@@ -47,7 +47,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  1.1.3    /    海克斯大乱斗";
+            Text="海斗助手  1.1.4    /    海克斯大乱斗";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -59,7 +59,7 @@ namespace HexDesk
             planData=new ArsenalData(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"arsenal"));
             equipment=new GearPanel(planData);
             equipment.ToggleBought+=ToggleItem;
-            equipment.ResetBought+=()=>{ if (!presenting) { bought.Clear();PlanChanged("已撤销全部已购记录。"); } };
+            equipment.ResetBought+=()=>{ if (!presenting) { mutedGear.UnionWith(bought);bought.Clear();PlanChanged("已撤销全部已购记录。"); } };
             equipment.FocusChanged+=value=>{
                 if (!presenting && value>=0 && value<=4 && focus!=value) {focus=value;PlanChanged("已更新出装情境。");}
             };
@@ -91,7 +91,9 @@ namespace HexDesk
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
             query.MatchReset+=()=>{
-                bought.Clear();focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
+                bought.Clear();mutedGear.Clear();BreakHud();hudNote="";restoreGrace=0;
+                focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
+                portraitScans=0;portraitNote="";
                 matchWindow=target!=null && target.MatchClient?target.Handle:IntPtr.Zero;matchEnded=false;
                 ResetRounds();
             };
@@ -171,7 +173,8 @@ namespace HexDesk
             Put(Btn(box,"演示三选一",Demo),24,439,130,28);
             Put(nextGame=Btn(box,"连续对局 · 开",ToggleNextGame),164,439,150,28);
             Put(restore=Btn(box,"重连恢复上局",RestorePrevious),323,439,140,28);
-            Put(Caption(box,"自动留候选，按轮补记确认。演示会重置本局。",Gold,13),473,438,357,31);
+            Put(hudSwitch=Btn(box,"底部识别 · 开",ToggleHud),473,439,145,28);
+            Put(hudHint=Caption(box,"",Gold,13),627,438,203,31);
             Put(Btn(box,"打开模拟卡面",Simulate),24,470,188,36);
             Put(Btn(box,"导入本地图片",Import),229,470,188,36);
             Put(Btn(box,"检查系统支持",CheckSystem),434,470,188,36);
@@ -246,18 +249,18 @@ namespace HexDesk
         private void ToggleItem(int id)
         {
             if (presenting || id<=0 || string.IsNullOrEmpty(GearCatalog.Name(id))) return;
-            if (bought.Remove(id)) { PlanChanged("已撤销记录  "+GearCatalog.Name(id)+"    ·    不会操作游戏装备"); return; }
+            if (bought.Remove(id)) { mutedGear.Add(id);PlanChanged("已撤销记录  "+GearCatalog.Name(id)+"    ·    不会操作游戏装备"); return; }
             if (bought.Count>=6) { Say("已购达到六件。先撤销误记，再添加新装备。");return; }
             int[] held=query.Owned;
             int conflict=bought.FirstOrDefault(x=>Incompatible(x,id,held));
             if (conflict>0) { Say("与已记的「"+GearCatalog.Name(conflict)+"」互斥，请先核对已购。");return; }
-            bought.Add(id);
+            mutedGear.Remove(id);bought.Add(id);
             PlanChanged("已记录第 "+bought.Count+" 件  "+GearCatalog.Name(id)+"    ·    仅作本局规划");
         }
         private void PlanChanged(string text)
         {
+            CancelScan();
             FollowStatus();
-            HideOverlay();
             RefreshPlan();
             SyncPanels();
             Say(text);

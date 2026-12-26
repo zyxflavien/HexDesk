@@ -105,6 +105,14 @@ namespace HexDesk
             return other!=null && Handle==other.Handle && tid==other.tid && pid==other.pid &&
                 kind==other.kind && title==other.title && Synthetic==other.Synthetic;
         }
+        [DllImport("user32.dll")] private static extern bool GetWindowDisplayAffinity(IntPtr h,out uint affinity);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr h,uint attr,out uint value,uint size);
+        internal bool HudVisible()
+        {
+            uint cloaked,affinity;
+            return MatchClient && !Synthetic && DwmGetWindowAttribute(Handle,14,out cloaked,4)==0 && cloaked==0 &&
+                GetWindowDisplayAffinity(Handle,out affinity) && affinity==0;
+        }
         internal bool Foreground(out Rectangle bounds)
         {
             bounds=Rectangle.Empty;

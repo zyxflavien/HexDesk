@@ -119,9 +119,9 @@ namespace HexDesk
 
         private sealed class Slot
         {
-            internal double X, Top, CenterY;
+            internal double X, PanelX, Top, CenterY;
             internal string Key = "";
-            internal bool OddEnding, Variant;
+            internal bool OddEnding, Variant, OutsideBody;
             internal readonly HashSet<string> Pairs = new HashSet<string>();
         }
 
@@ -143,6 +143,15 @@ namespace HexDesk
                 line.Width <= f.Width - line.X && line.Height <= f.Height - line.Y;
         }
 
+        // Native description strips are centered on each panel, not on the
+        // possibly clipped title. Allow integer rounding at the crop edges.
+        private static bool InBody(OcrLine line, Slot slot, double h)
+        {
+            return Math.Abs(CenterX(line) - slot.PanelX) + line.Width * .5 <= .123 * h + 1 &&
+                line.Y >= .441 * h - 2 && line.Y + line.Height <= .594 * h + 1 &&
+                line.Height >= .006 * h && line.Height <= .024 * h;
+        }
+
         // Only a native panel layout may stand in for absent title anchors.
         // Icon keys are not proof that the panels exist.
         private static Slot[] Locate(ScanFrame f, Lexicon db, int n)
@@ -151,6 +160,8 @@ namespace HexDesk
             var slots = Enumerable.Range(0, n).Select(i => new Slot {
                 X = f.Width * .5 + (i - (n - 1) * .5) * .34 * h
             }).ToArray();
+            foreach (var slot in slots) slot.PanelX = slot.X;
+            bool skippedBody = false;
             foreach (var l in f.Lines)
             {
                 if (!Valid(l, f)) return null;
@@ -168,6 +179,15 @@ namespace HexDesk
                     if (y < .68 * h && db.Titles.Contains(key)) return null;
                     continue;
                 }
+                // Native OCR may emit the very same box in Lines and CardText.
+                // Its first line can fall inside the broad title search band.
+                if (f.CardLayout == n && InBody(l, slot, h) && !db.Titles.Contains(key) &&
+                    f.CardText != null && f.CardText.Any(t => t != null && t.X == l.X && t.Y == l.Y &&
+                        t.Width == l.Width && t.Height == l.Height && t.Text == l.Text))
+                {
+                    skippedBody = true;
+                    continue;
+                }
                 if (slot.Key.Length != 0 && (slot.Key != key || Math.Abs(slot.CenterY - y) > .005 * h))
                     return null;
                 slot.Key = key;
@@ -183,6 +203,8 @@ namespace HexDesk
             if ((!native && anchors.Length < n - 1) || anchors.Select(c => c.Key).Distinct().Count() != anchors.Length)
                 return null;
             double cy = anchors.Length > 0 ? anchors.Average(c => c.CenterY) : .41 * h;
+            if (skippedBody && (cy < .38 * h || cy > .435 * h || f.Bench == null ||
+                !VisionService.SafeRefresh(f))) return null;
             double top = anchors.Length > 0 ? anchors.Average(c => c.Top) : .398 * h;
             bool sparse = anchors.Length < n - 1;
             if (sparse && (cy < .38 * h || cy > .44 * h)) return null;
@@ -200,6 +222,7 @@ namespace HexDesk
                     l.Height > .05 * h || l.Width > .31 * h) continue;
                 var slot = slots.FirstOrDefault(s => Math.Abs(CenterX(l) - s.X) + l.Width * .5 <= .163 * h);
                 if (slot == null) continue;
+                if (!InBody(l, slot, h)) slot.OutsideBody = true;
                 string line = Normalize(l.Text, true);
                 for (int i = 1; i < line.Length; i++)
                     if (line[i-1] != ' ' && line[i] != ' ') slot.Pairs.Add(line.Substring(i-1, 2));
@@ -277,6 +300,20 @@ namespace HexDesk
             return best;
         }
 
+        // Do not award extra title points for a two-glyph OCR fragment. It
+        // must independently win by the stricter body and icon margins, with
+        // exact anchors everywhere else and no competing dictionary title.
+        private static bool CorroboratedFragment(Score score, Slot slot, Lexicon db)
+        {
+            string key = slot.Key, name = score.Card.Stem;
+            if (!score.Strong || score.Match < .38 || score.Title != 0 || score.Card.Ambiguous ||
+                slot.OutsideBody || slot.OddEnding || key.Length != 2 || key.Contains("!") ||
+                db.Titles.Contains(key)) return false;
+            if (name.Length == 2) return (name[0] == key[0]) != (name[1] == key[1]);
+            return name.Length > 2 && (name.StartsWith(key, StringComparison.Ordinal) ||
+                name.EndsWith(key, StringComparison.Ordinal));
+        }
+
         private static string Describe(Score s, int index)
         {
             return string.Format(CultureInfo.InvariantCulture,
@@ -327,6 +364,14 @@ namespace HexDesk
                     results[i] = Evaluate(slots[i], db, icons);
                 }
                 int uncertain = results.Count(r => !r.Exact);
+                if (uncertain == 1 && scene.Cards.Count == 0 && frame.CardLayout == n &&
+                    frame.Bench != null && results.All(r => !r.Exact || r.Accept))
+                {
+                    int i = Array.FindIndex(results, r => !r.Exact);
+                    var fragment = results[i];
+                    if (!fragment.Accept && CorroboratedFragment(fragment, slots[i], db) && VisionService.SafeRefresh(frame))
+                        fragment.Accept = fragment.Supported = true;
+                }
                 if (uncertain > 1)
                     foreach (var r in results)
                         if (!r.Exact) r.Accept &= frame.CardLayout == n && r.Strong;

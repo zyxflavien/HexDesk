@@ -13,6 +13,8 @@ namespace HexDesk
 
         private const long MinRepeat = 350, MaxRepeat = 40000, MinGap = 60000;
         private const long ShortLoss = 15000, ResumeWindow = 20000, VerifyWindow = 6000;
+        // Once a full foreground interval has elapsed, normal evidence rules take over.
+        private const long MaxRenewLoss = 30000, RenewalLife = MinGap, FreshSpan = 12000;
         private const string Subject = @"(?:海克斯(?:强化)?|强化符文|强化|符文)";
         private const string Selection = @"(?:请?选择" + Subject + "|" + Subject + "选择|" + Subject + ")";
         private static readonly Regex Heading = new Regex(
@@ -31,6 +33,8 @@ namespace HexDesk
         private long observed, lastCards, firstCards, lastSample, firstSignal, firstPlay, lastPlay;
         // observed, lostAt, savedAt use the caller's clock. Play and deal times exclude interruptions.
         private long lostAt, paused, savedAt, restartAt, verifyStart;
+        private long returnedAt;
+        private bool rejectedOnce, singleAnchor;
         private int[] verifyIds;
         private int samples, signal;
         private readonly HashSet<int> marks = new HashSet<int>();
@@ -47,7 +51,7 @@ namespace HexDesk
             Hint = reason;
             observed = lastCards = lostAt = restartAt = verifyStart = -1;
             paused = 0;
-            haveCards = false;
+            haveCards = singleAnchor = false;
             previous = null;
             ClearPending();
             ClearGap();
@@ -72,7 +76,8 @@ namespace HexDesk
 
         private void ClearGap()
         {
-            lastSample = firstPlay = lastPlay = savedAt = -1;
+            lastSample = firstPlay = lastPlay = savedAt = returnedAt = -1;
+            rejectedOnce = false;
             samples = 0;
             marks.Clear();
         }
@@ -97,6 +102,16 @@ namespace HexDesk
         {
             return haveCards && Round > 0 && Round < 4 && now - Math.Max(lastCards, restartAt) >= MinGap &&
                 samples >= 6 && marks.Count >= 4 && lastPlay - firstPlay >= 20000;
+        }
+
+        private bool CanRevalidate(long now)
+        {
+            if (savedAt < 0 || returnedAt < 0) return false;
+            if (returnedAt - savedAt <= ShortLoss && observed - savedAt <= ResumeWindow) return true;
+            // A longer interruption or an expired immediate return needs independent,
+            // changing play observations AFTER focus returns. Neither clock alone suffices.
+            return observed - returnedAt <= RenewalLife && samples >= 6 && marks.Count >= 4 &&
+                lastPlay - firstPlay >= FreshSpan && now - lastPlay <= FreshSpan;
         }
 
         private static int Digit(string s)
@@ -253,20 +268,24 @@ namespace HexDesk
             {
                 long away = nowMs - lostAt;
                 paused += away;
-                if (away > ShortLoss)
-                {
-                    savedAt = -1;
-                    restartAt = nowMs - paused;
-                }
+                if (away > ShortLoss) restartAt = nowMs - paused;
+                if (away > MaxRenewLoss) savedAt = -1;
+                returnedAt = nowMs;
                 lostAt = -1;
             }
-            if (savedAt >= 0 && nowMs - savedAt > ResumeWindow) savedAt = -1;
+            if (savedAt >= 0 && nowMs - returnedAt > RenewalLife) savedAt = -1;
             nowMs -= paused;
             if ((scene.Status ?? "").Contains("冲突") ||
                 (scene.Cards.Count > 0 && f.CardLayout != 0 && f.CardLayout != scene.Cards.Count))
             {
                 ClearPending();
-                ClearGap();
+                // One empty scene rejection is not a deal. Preserve a mature interval
+                // only for a fresh two-frame check. Never keep a mixed or partial row.
+                if (!rejectedOnce && scene.Cards.Count == 0 && !scene.Shop &&
+                    (scene.Heroes == null || scene.Heroes.Count == 0) &&
+                    ((EnoughPlay(lastPlay) && nowMs - lastPlay <= ResumeWindow) || CanRevalidate(nowMs)))
+                    rejectedOnce = true;
+                else ClearGap();
                 Hint = reason + " · 布局或场景冲突";
                 return;
             }
@@ -307,11 +326,12 @@ namespace HexDesk
             {
                 ClearPending();
                 firstCards = nowMs;
-                bool enoughPlay = EnoughPlay(nowMs);
+                bool enoughPlay = EnoughPlay(nowMs) && (!rejectedOnce || nowMs - lastPlay <= ResumeWindow);
+                bool returning = CanRevalidate(nowMs);
                 advance = haveCards && Round > 0 && Round < 4 &&
-                    (resume || enoughPlay || savedAt >= 0) && NewDeal(ids);
-                freshGap = advance && enoughPlay;
-                if (advance && !freshGap && (savedAt >= 0 || interruptedCheck))
+                    (resume || enoughPlay || returning) && NewDeal(ids);
+                freshGap = advance && enoughPlay && !rejectedOnce && !singleAnchor;
+                if (advance && !freshGap && (returning || interruptedCheck || rejectedOnce || singleAnchor))
                 {
                     verifyIds = ids;
                     if (!interruptedCheck) verifyStart = nowMs;
@@ -343,6 +363,15 @@ namespace HexDesk
                 Hint = reason + " · 画面依据冲突";
                 return;
             }
+            // A very short opening can have one exact observation only. It never
+            // increments the round. Require two strong, matching new observations
+            // after a full play interval before advancing from this weaker baseline.
+            if (!haveCards && Round > 0 && evidence == 0 && StrongOffer(f, scene, evidence))
+            {
+                haveCards = singleAnchor = true;
+                previous = ids;
+            }
+            if (singleAnchor && advance && !StrongOffer(f, scene, evidence)) advance = false;
             if (freshGap && StrongOffer(f, scene, evidence))
             {
                 Round++;
@@ -381,6 +410,7 @@ namespace HexDesk
                 reason = "第 " + Round + " 轮 · 依选卡间隔推测";
             }
             settled = haveCards = true;
+            singleAnchor = false;
             verifyIds = null;
             previous = ids;
             Hint = reason;

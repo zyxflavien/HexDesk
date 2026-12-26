@@ -297,6 +297,18 @@ namespace HexDesk
             int i=HeldAt(x,y);
             if (i>=0) ToggleOwned(owned[i]);
         }
+        internal int AddHudCards(int[] ids)
+        {
+            int before=owned.Count;
+            var fresh=ids.Where(id=>names.ContainsKey(id) && !owned.Contains(id) && !dismissed.Contains(id)).Distinct().ToArray();
+            if(fresh.Length==0 || before+fresh.Length>Book.MaxOwned) return 0;
+            foreach(int id in fresh)
+            {
+                owned.Add(id);recognized.Add(id);cards.Remove(id);PickNoted?.Invoke(id,-1);
+            }
+            Reload();
+            return owned.Count-before;
+        }
         internal void ApplyScene(Scene scene)
         {
             // Explicit owned labels only. Manual undo suppresses repeat OCR until re-confirmed.

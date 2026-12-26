@@ -43,6 +43,8 @@ namespace HexDesk
         private readonly Label selfHint;
         private bool autoSelf=true;
         private int candidateHero,heroHits;
+        private int portraitScans;
+        private string portraitNote="";
         private long heroAt;
         private Rectangle heroArea;
         private bool NeedsSelf => autoSelf && !query.Confirmed && target!=null && target.MatchClient;
@@ -67,7 +69,7 @@ namespace HexDesk
         {
             if (target==null || !target.MatchClient || !autoSelf) return;
             if (query.Confirmed) query.ForgetHero(); else CancelScan();
-            next=0;
+            portraitScans=0;portraitNote="";next=0;
             State("已解除英雄锁定。"+(automatic?"切回游戏后重新识别。":"请开启自动监测或连续单次识别。"));
         }
         private void SelfStatus()
@@ -80,8 +82,8 @@ namespace HexDesk
                 !autoSelf?"未确认本人，请手选英雄":
                 target==null?"未确认本人 · 绑定对局窗口后比对局内头像":
                 !target.MatchClient?"仅对局窗口支持自动认英雄":
-                !inFront?"等待游戏前台 · 未确认前不显示本人胜率":
-                "头像复核 "+heroHits+" / 3    ·    未确认时可手选";
+                !inFront?"等待前台"+(portraitNote.Length==0?"":"  ·  上次"+portraitNote):
+                (portraitNote.Length==0?"等待头像":portraitNote)+"  ·  可手选或纠正";
         }
         private static readonly string[] NonMatchMarkers={
             "选择英雄","英雄选择","选择你的英雄","备战席","锁定英雄","点击锁定","重新随机选择",
@@ -109,20 +111,137 @@ namespace HexDesk
         private void ObserveSelf(ScanFrame f,Scene scene,Rectangle area,long now)
         {
             if (!NeedsSelf || !inFront || !MayUseHud(scene) || !MayReadHud(f) ||
-                f.SelfHero<=0 || !(f.SelfScore>=.87f && f.SelfScore<=1 && f.SelfMargin>=.055f && f.SelfMargin<=1) ||
+                f.Width!=area.Width || f.Height!=area.Height || f.SelfRead==HudRead.Skipped)
+            {
+                portraitNote="未检查头像";ForgetEvidence();return;
+            }
+            portraitScans++;
+            if (f.SelfRead!=HudRead.Hit || f.SelfHero<=0 ||
+                !(f.SelfScore>=.87f && f.SelfScore<=1 && f.SelfMargin>=.055f && f.SelfMargin<=1) ||
                 !Book.Heroes.Any(x=>x.Id==f.SelfHero))
             {
+                portraitNote=f.SelfRead==HudRead.LowScore?"头像相似度不足":
+                    f.SelfRead==HudRead.LowMargin?"头像难区分":
+                    f.SelfRead==HudRead.Unavailable?"头像识别异常":"未匹配到头像";
                 ForgetEvidence();return;
             }
             if (candidateHero!=f.SelfHero || heroArea!=area || now-heroAt>12000) heroHits=0;
             candidateHero=f.SelfHero;heroArea=area;heroAt=now;
-            if (++heroHits<3) return;
+            portraitNote="头像复核 "+(++heroHits)+"/3";
+            if (heroHits<3) return;
             updatingFromScan=true;
             try { query.AcceptPortrait(candidateHero); }
             finally { updatingFromScan=false; }
             ForgetEvidence();
             lastApplied="";
         }
+        #region Foreground inventory
+        private readonly Button hudSwitch;
+        private readonly Label hudHint;
+        private bool hudEnabled=true,hudTrusted;
+        private long nextHud,lastHud,restoreGrace;
+        private Rectangle hudBounds;
+        private int hudHero;
+        private readonly HashSet<int> mutedGear=new HashSet<int>();
+        private readonly Dictionary<int,int> hudGear=new Dictionary<int,int>(),hudCards=new Dictionary<int,int>();
+        private string hudNote="";
+        private bool HudArmed => hudEnabled && automatic && hudTrusted && target!=null &&
+            target.MatchClient && !target.Synthetic && query.Confirmed && inFront && !closing;
+
+        private void VerifyHud()
+        {
+            hudTrusted=false;
+            if (!automatic || !hudEnabled || target==null || !target.MatchClient || target.Synthetic) return;
+            if (follower.Armed) { hudTrusted=true; return; }
+            if (continuous) return;
+            // Reuse the same program identity checks without enabling follow.
+            var verifier=new MatchFollower();
+            try {hudTrusted=verifier.Arm(target);}
+            finally {verifier.Clear();}
+        }
+        private void ToggleHud()
+        {
+            hudEnabled=!hudEnabled;
+            CancelScan();VerifyHud();next=0;
+            State(hudEnabled?"自动监测时复核底部已选和已购，误记可撤销。":"底部识别已关，保留已有记录。");
+        }
+        private void HudStatus()
+        {
+            hudSwitch.Text="底部识别 · "+(hudEnabled?"开":"关");
+            Mark(hudSwitch,hudEnabled);
+            hudHint.Text=!hudEnabled?"保留已选与已购":
+                !automatic?"自动时核对已选与已购":
+                !hudTrusted?"仅限验证通过的对局":
+                !query.Confirmed?"等待确认本人":
+                hudNote.Length!=0?hudNote:!inFront?"等待对局前台":"等待清晰的底部图标";
+        }
+        private void BreakHud()
+        {
+            hudGear.Clear();hudCards.Clear();lastHud=0;hudHero=0;
+        }
+        private static bool PlayFrame(ScanFrame f,Scene scene)
+        {
+            return f.CardLayout==0 && f.CardText.Count==0 && f.IconScores.Count==0 &&
+                f.Lines.Any(l=>l!=null && !string.IsNullOrWhiteSpace(l.Text)) && MayReadHud(f) &&
+                CardContinuity.Ambiguous(scene) && MayUseHud(scene) && VisionService.SafeRefresh(f);
+        }
+        private static int[] AdvanceHud(Dictionary<int,int> counts,int[] ids)
+        {
+            foreach(int id in counts.Keys.Except(ids).ToArray()) counts.Remove(id);
+            foreach(int id in ids)
+            {
+                int n;
+                counts.TryGetValue(id,out n);
+                counts[id]=Math.Min(n+1,3);
+            }
+            return ids.Where(id=>counts[id]==3).ToArray();
+        }
+        private void ObserveHud(ScanFrame frame,Scene scene,Rectangle bounds,bool requested,long now)
+        {
+            if (!HudArmed || !PlayFrame(frame,scene))
+            {
+                BreakHud();return;
+            }
+            if (!requested) return;
+            Rectangle actual;
+            if (!frame.HudChecked || frame.Width!=bounds.Width || frame.Height!=bounds.Height ||
+                !target.Foreground(out actual) || actual!=bounds || !target.HudVisible())
+            {
+                BreakHud();hudNote="未能核对底部图标";return;
+            }
+            if (hudBounds!=bounds || hudHero!=query.Hero.Id || now-lastHud>10000) BreakHud();
+            hudHero=query.Hero.Id;hudBounds=bounds;lastHud=now;
+            var picks=AdvanceHud(hudCards,frame.HeldAugments);
+            var items=AdvanceHud(hudGear,frame.HeldItems);
+            int added=0;
+            updatingFromScan=true;
+            try {added=query.AddHudCards(picks);}
+            finally {updatingFromScan=false;}
+            int[] held=query.Owned;
+            var candidates=items.Where(id=>!mutedGear.Contains(id) && !bought.Contains(id) &&
+                (GearCatalog.Legendary(id) || GearCatalog.Boots(id)) && !string.IsNullOrEmpty(GearCatalog.Name(id))).ToArray();
+            // Slot order is not purchase order. Never infer the first legendary
+            // from a set of several new possibilities, or resolve conflicts by position.
+            Func<int,bool> big=id=>GearCatalog.Legendary(id) && !GearCatalog.Boots(id);
+            bool ambiguous=!bought.Any(big) && frame.HeldItems.Count(big)>1;
+            int before=bought.Count;
+            foreach(int id in candidates)
+            {
+                if (bought.Count>=6 || (ambiguous && big(id)) || bought.Any(x=>Incompatible(x,id,held)) ||
+                    candidates.Any(x=>x!=id && Incompatible(x,id,held))) continue;
+                bought.Add(id);
+            }
+            if (bought.Count!=before || added!=0)
+            {
+                RefreshPlan();SyncPanels();FollowStatus();
+            }
+            int progress=hudGear.Values.Concat(hudCards.Values).DefaultIfEmpty().Max();
+            hudNote=ambiguous && candidates.Any(big)?"多件装备，请手记首件":
+                progress==0?"暂未认出底部图标":progress<3?"底部图标复核 "+progress+"/3":
+                "本局已记 "+held.Length+" 卡 · "+bought.Count+" 件";
+        }
+        #endregion
+
         private readonly AutoRound tracker=new AutoRound();
         private readonly Button follow,fixedRound;
         private readonly Button[] roundButtons=new Button[5];
@@ -155,7 +274,7 @@ namespace HexDesk
         }
         private void InterruptRounds()
         {
-            ForgetEvidence();
+            ForgetEvidence();BreakHud();
             if (seeded) tracker.LostFocus(clock.ElapsedMilliseconds);
         }
         private void SetFollow(bool value)
@@ -183,7 +302,7 @@ namespace HexDesk
             if (!Tracking || !inFront) return;
             tracker.Observe(f,scene,now);
             deferRound=false;
-            if (scene.Cards.Count==3 || scene.Cards.Count==4)
+            if (scene.Partial==null && (scene.Cards.Count==3 || scene.Cards.Count==4))
             {
                 var ids=scene.Cards.Select(c=>c.Id).ToArray();
                 if (tracker.Hint.Contains("待复核"))
@@ -205,7 +324,7 @@ namespace HexDesk
         private void UpdateContext()
         {
             FollowStatus();
-            SelfStatus();
+            SelfStatus();HudStatus();
             contextLabel.Text=ShortContext()+"  ·  "+(show?"浮窗开":"浮窗关");
             Mark(follow,autoRounds);
             Mark(fixedRound,!autoRounds);
@@ -219,11 +338,12 @@ namespace HexDesk
         private void Counts()
         {
             countLabel.Text=target==null?"绑定后显示识别次数和最近结果。":
-                "手动 "+manualCount+"    自动 "+autoCount+"    完整 "+fullCount+"    两卡 "+pairCount+
+                "手动 "+manualCount+"    自动 "+autoCount+"    完整 "+fullCount+"    局部 "+pairCount+
                 "    未见卡面 "+noCardCount+"    卡面未读全 "+incompleteCount+"    商店 "+shopCount+"    失焦 "+lostCount+"    异常 "+faultCount;
         }
         private void ResetCounts()
         {
+            portraitNote="";portraitScans=0;
             manualCount=autoCount=fullCount=pairCount=incompleteCount=noCardCount=shopCount=lostCount=faultCount=0;
             recentManual.Text="最近手动    —"; recentAuto.Text="最近自动    —";
             lastRecognized.Text="";
@@ -263,6 +383,8 @@ namespace HexDesk
         }
         private string Floating()
         {
+            if (target!=null && target.MatchClient && !query.Confirmed && overlay.Visible)
+                return "仅卡名 · 本人未确认";
             if (target!=null && !target.Synthetic && !query.Confirmed && !overlay.Visible)
                 return "本人未确认，等待头像或手选";
             return !show?"浮窗已关":overlay.Visible?"浮窗已显示":"未显示浮窗，请核对已选和窗口大小";
@@ -284,10 +406,10 @@ namespace HexDesk
         private void Summarize(bool manual,Scene scene)
         {
             string reason;
-            if (scene.Cards.Count==2)
+            if (scene.Partial!=null)
             {
                 pairCount++;
-                reason="仅识别 2 张，缺失位置留空";
+                reason="局部 "+scene.Cards.Count+" 张 / "+scene.Partial.Columns+" 列，缺位留空";
             }
             else if (scene.Cards.Count>0)
             {
@@ -415,7 +537,7 @@ namespace HexDesk
         }
         private void CancelScan()
         {
-            ForgetEvidence();
+            ForgetEvidence();BreakHud();hudNote="";
             if (pending!=0) Recent(true,"切换模式，已取消等待");
             if (readingVersion==generation) Recent(readingManual,"切换模式，已取消识别");
             generation++;
@@ -471,7 +593,7 @@ namespace HexDesk
             // Snapshot only when leaving the old match, including late backfills.
             int hero=query.Confirmed?query.Hero.Id:previousHero;
             var picks=query.SavePicks();var choices=ledger.SaveChoices();
-            int[] items=bought.ToArray();
+            int[] items=bought.ToArray(),suppressed=mutedGear.ToArray();
             int mode=focus,round=query.Round;
             bool hasData=query.Owned.Length>0 || items.Length>0 || round>1 ||
                 Enumerable.Range(0,5).Any(r=>ledger.Candidates(r).Length>0);
@@ -484,7 +606,7 @@ namespace HexDesk
             query.ResetMatch();
             if (!nextTarget.Foreground(out actual) || actual!=bounds)
             {
-                picks();choices();bought.AddRange(items);focus=mode;planKey="";
+                picks();choices();bought.AddRange(items);mutedGear.UnionWith(suppressed);focus=mode;planKey="";
                 query.SetRound(round);
                 Stop("接续时已失焦，已保留原记录，请重新绑定。");
                 return;
@@ -493,14 +615,14 @@ namespace HexDesk
             waiting=false;matchEnded=false;matchWindow=target.Handle;
             sources.Items.Clear();sources.Items.Add(target);sources.SelectedIndex=0;
             Counts();Register();
-            automatic=true;next=0;
+            automatic=true;next=0;VerifyHud();
             StartRounds();
             if (hasData)
             {
-                previousHero=hero;
+                previousHero=hero;restoreGrace=now+30000;
                 previousMatch=()=>{
                     if (!query.Confirmed && hero>0) query.RestoreHero(hero);
-                    picks();choices();bought.AddRange(items);focus=mode;planKey="";
+                    picks();choices();bought.AddRange(items);mutedGear.UnionWith(suppressed);focus=mode;planKey="";
                     tracker.Reset();seeded=false;startRound=Math.Max(1,round);
                     query.SetRound(round);
                     StartRounds();
@@ -517,7 +639,7 @@ namespace HexDesk
         }
         private void Stop(string reason,bool wait=false)
         {
-            waiting=wait;
+            waiting=wait;hudTrusted=false;nextHud=restoreGrace=0;
             previousMatch=null;
             previousHero=wait && query.Confirmed?query.Hero.Id:0;
             if (!wait) follower.Clear();
@@ -659,14 +781,14 @@ namespace HexDesk
         {
             if (target==null) { State("请先选择并绑定窗口。"); return; }
             CancelScan();
-            automatic=!automatic;
+            automatic=!automatic;hudTrusted=false;
             next=0;
             autoButton.Text=automatic?"暂停自动":"开启自动";
             if (!automatic) { follower.Clear(); InterruptRounds(); tools.ResetSession(); }
             else
             {
                 if (continuous && target.MatchClient) follower.Arm(target);
-                StartRounds();
+                VerifyHud();StartRounds();
             }
             State(automatic?"自动已开，保留候选。"+(pickEnabled?"快捷记卡已开，请核对后按 Ctrl + Shift + 数字。":"快捷记卡关，点「按轮补记」确认实际已选。"):"已暂停自动监测，候选保留，可按轮补记。");
         }
@@ -709,6 +831,7 @@ namespace HexDesk
                 inFront=front;
                 if (!front)
                 {
+                    HideOverlay();
                     InterruptRounds();
                     lostCount++; Counts();
                     if (readingVersion==generation) Recent(readingManual,"识别时失焦，本帧已丢弃");
@@ -742,8 +865,11 @@ namespace HexDesk
             bool requestSelf=!imported && inFront && NeedsSelf;
             int delay=interval;
             long start=clock.ElapsedMilliseconds;
+            bool requestHud=!imported && HudArmed && start>=nextHud && (!CanRestore || start>=restoreGrace);
+            if(requestHud) nextHud=start+1200;
             var claim=confirmSlot<0?null:offer;
-            var anchor=!imported && automatic && show && overlay.Visible && inFront && start<expires ?
+            bool allowPartial=!imported && automatic && show && inFront && selected!=null && !selected.Synthetic;
+            var anchor=allowPartial ?
                 continuity.PairReference(selected,requested,start):null;
             if (!imported)
             {
@@ -770,13 +896,32 @@ namespace HexDesk
                                 selected.Foreground(out live) && live==requested;
                         };
                     }
-                    var frame=imported?CaptureService.ReadImage(file):CaptureService.ReadWindow(selected.Handle,permission);
+                    Func<ScanFrame,bool> inventory=null;
+                    if(requestHud)
+                    {
+                        inventory=input=>{
+                            Rectangle live;
+                            if(generation!=version || input.Width!=requested.Width || input.Height!=requested.Height ||
+                                !selected.Foreground(out live) || live!=requested || !selected.HudVisible()) return false;
+                            if(checkedScene==null) checkedScene=VisionService.Analyze(input);
+                            return PlayFrame(input,checkedScene) && generation==version &&
+                                selected.Foreground(out live) && live==requested;
+                        };
+                    }
+                    var frame=imported?CaptureService.ReadImage(file):CaptureService.ReadWindow(selected.Handle,permission,inventory);
                     var analysis=string.IsNullOrEmpty(frame.Error)?checkedScene??VisionService.Analyze(frame):null;
-                    bool tryPair=anchor!=null && (frame.CardLayout==0 || frame.CardLayout==3) &&
+                    bool tryPair=allowPartial && (frame.CardLayout==0 || frame.CardLayout==3 || frame.CardLayout==4) &&
                         CardContinuity.Ambiguous(analysis) && frame.Bench.Count==0 &&
-                        frame.Width==requested.Width && frame.Height==requested.Height && frame.Lines.Count>=2 &&
+                        frame.Width==requested.Width && frame.Height==requested.Height &&
                         VisionService.SafeRefresh(frame);
-                    var pair=tryPair?VisionService.PartialCards(frame,anchor):null;
+                    var pair=tryPair && selected.MatchClient?VisionService.CurrentPartial(frame):null;
+                    if (tryPair && pair==null && anchor!=null && frame.Lines.Count>=2) pair=VisionService.PartialCards(frame,anchor);
+                    if (analysis!=null && analysis.Cards.Count>0 && frame.CardLayout!=0 &&
+                        frame.CardLayout!=analysis.Cards.Count)
+                    {
+                        analysis=new Scene { Status="布局与标题冲突，已隐藏提示" };
+                        pair=null;
+                    }
                     return new { frame, scene=analysis, pair };
                 });
                 if (closing || version!=generation || selected!=target) return;
@@ -824,6 +969,7 @@ namespace HexDesk
                 // Repeat observations are evidence even if the same cards need no UI reload.
                 if (!imported)
                 {
+                    ObserveHud(f,scene,currentBounds,requestHud,clock.ElapsedMilliseconds);
                     if (requestSelf) ObserveSelf(f,scene,currentBounds,clock.ElapsedMilliseconds);
                     ObserveRound(f,scene,clock.ElapsedMilliseconds);
                     if(ReliableDeal(f,scene,currentBounds) && !(Tracking && tracker.Hint.Contains("冲突")))
@@ -847,28 +993,35 @@ namespace HexDesk
                         return;
                     }
                 }
-                if (scene.Cards.Count==0) ReleaseOffer();
+                if (scene.Cards.Count==0 || scene.Partial!=null) ReleaseOffer();
                 bool usable=scene.Cards.Count>0 || scene.Shop || scene.Heroes.Count>0 || scene.Owned.Count>0;
                 if (!imported && !usable)
                 {
                     long now=clock.ElapsedMilliseconds;
                     var pair=response.pair;
-                    long pairExpiry;
-                    if (!unknown && automatic && inFront && show && overlay.Visible && now<expires &&
-                        pair!=null && pair.Cards.Count==2 && !pair.Shop && pair.Heroes.Count==0 && pair.Owned.Count==0 &&
-                        continuity.PairReference(selected,currentBounds,now)!=null &&
+                    long pairExpiry=0;
+                    if (allowPartial && automatic && inFront && show && pair!=null && pair.Partial!=null &&
+                        !pair.Shop && !pair.PracticeSurface && pair.Heroes.Count==0 && pair.Owned.Count==0 &&
                         selected.Foreground(out currentBounds) && currentBounds==requested &&
-                        continuity.AcceptPartial(f,pair,now,out pairExpiry))
+                        (pair.Partial.Independent
+                            ? continuity.AcceptCurrent(selected,currentBounds,f,pair,now,out pairExpiry)
+                            : continuity.PairReference(selected,currentBounds,now)!=null &&
+                                continuity.AcceptPartial(f,pair,now,out pairExpiry)))
                     {
-                        // Two freshly read slots are overlay-only. Never copy a missing slot,
-                        // update the comparison model, or extend the original three-card anchor.
-                        overlay.SetPlan(planData,plan,combos);
-                        overlay.Present(currentBounds,pair,query.Hero.Id,query.Round,query.Owned);
-                        expires=pairExpiry;
+                        // Only the current partial result reaches the overlay. No
+                        // missing column, shortcut, ownership, round or history mutation.
+                        lastBounds=currentBounds;
+                        if(unknown) overlay.AwaitHero(currentBounds,pair,autoSelf?heroHits:-1);
+                        else
+                        {
+                            overlay.SetPlan(planData,plan,combos);
+                            overlay.Present(currentBounds,pair,query.Hero.Id,query.Round,query.Owned);
+                        }
+                        expires=Math.Min(pairExpiry,now+CardContinuity.PartialMs);
                         if (!overlay.Visible) HideOverlay();
                         delay=CardContinuity.RetryMs;
                         Summarize(manual,pair);
-                        lastResult=prefix+" · "+pair.Status+"，主面板保留上次完整结果。";
+                        lastResult=prefix+" · "+pair.Status+(unknown?"，仅卡名，请手选英雄。":"，主面板保留上次完整结果。");
                     }
                     else
                     {
@@ -895,14 +1048,22 @@ namespace HexDesk
                     if (imported) SwitchPage(scene.Heroes.Count>0?2:0);
                 }
                 lastApplied=usable?signature:"";
-                if (!imported && usable && (!unknown || scene.Heroes.Count>0) && show &&
+                bool waitingIdentity=unknown && selected.MatchClient && scene.Cards.Count>=3 &&
+                    !scene.Shop && scene.Heroes.Count==0 && !scene.PracticeSurface && MayReadHud(f) &&
+                    (f.CardLayout==0 || f.CardLayout==scene.Cards.Count) &&
+                    f.Width==requested.Width && f.Height==requested.Height;
+                if (!imported && usable && (!unknown || scene.Heroes.Count>0 || waitingIdentity) && show &&
                     selected.Foreground(out currentBounds) && requested==currentBounds)
                 {
                     bool cards=scene.Cards.Count==3 || scene.Cards.Count==4;
                     if (!cards || !automatic) continuity.Clear();
                     lastBounds=currentBounds;
-                    overlay.SetPlan(planData,unknown?null:plan,unknown?Array.Empty<ComboRow>():combos);
-                    overlay.Present(currentBounds,scene,unknown?0:query.Hero.Id,query.Round,query.Owned);
+                    if (waitingIdentity) overlay.AwaitHero(currentBounds,scene,autoSelf?heroHits:-1);
+                    else
+                    {
+                        overlay.SetPlan(planData,unknown?null:plan,unknown?Array.Empty<ComboRow>():combos);
+                        overlay.Present(currentBounds,scene,unknown?0:query.Hero.Id,query.Round,query.Owned);
+                    }
                     long now=clock.ElapsedMilliseconds;
                     if (automatic && cards && overlay.Visible)
                     {
@@ -920,7 +1081,7 @@ namespace HexDesk
                 if (!imported) Summarize(manual,scene);
                 lastResult=prefix+" · "+scene.Status+"   /   "+f.Width+" × "+f.Height+"，"+f.Lines.Count+" 行";
                 if (unknown && scene.Heroes.Count==0)
-                    lastResult+="    ·    本人未确认，等待头像或手选";
+                    lastResult+=autoSelf?"    ·    本人未确认，等待头像或手选":"    ·    请手选英雄";
                 if (claim!=null) lastResult+="    ·    复核不一致，未记卡";
                 State(lastResult);
             }
@@ -934,7 +1095,12 @@ namespace HexDesk
                 readingVersion=-1;
                 if (version==generation)
                 {
-                    if (automatic && NeedsSelf && heroHits>0) delay=Math.Min(delay,450);
+                    if (automatic && NeedsSelf)
+                    {
+                        if (heroHits>0) delay=Math.Min(delay,CardContinuity.RetryMs);
+                        else if (portraitScans>0 && portraitScans<=3 && portraitNote!="未检查头像")
+                            delay=Math.Min(delay,CardContinuity.PollMs);
+                    }
                     next=clock.ElapsedMilliseconds+delay;
                 }
             }
@@ -944,14 +1110,22 @@ namespace HexDesk
             ReleaseOffer();
             long now=clock.ElapsedMilliseconds;
             Rectangle actual;
-            bool front=automatic && inFront && show && overlay.Visible && target==selected &&
+            bool front=automatic && inFront && show && target==selected &&
                 selected.Foreground(out actual) && actual==bounds;
             bool quick=front && now<expires && continuity.Current(selected,bounds,now) &&
                 (scene==null || CardContinuity.Ambiguous(scene));
             int retry;
             lastApplied="";
-            if (quick && continuity.Rechecking(selected,bounds,frame,scene,now,out retry))
+            long until;
+            if (front && continuity.WatchLayout(selected,bounds,frame,scene,now,out until,out retry))
             {
+                lastBounds=bounds;expires=until;
+                if (expires==0)
+                {
+                    overlay.Clear();
+                    lastResult+="  ·  正在快速复核";
+                    return retry;
+                }
                 // Replace, do not append to, the old score layer. Never arm shortcuts here.
                 overlay.Recheck(bounds);
                 if (overlay.Visible)

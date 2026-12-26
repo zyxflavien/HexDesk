@@ -8,18 +8,14 @@ namespace HexDesk
     // Single-frame decision. Never keep a frame, sampled patch or previous hero.
     internal static class OwnPortrait
     {
-        private const int W = 264, H = 106;
+        // Distances are in 720-height coordinates, measured from bottom center.
+        // Leave enough padding around larger icons for the entire sample disk.
+        private const int LeftOffset = 356, W = 288, H = 122, Shortlist = 18;
         private const float MinScore = .87f, MinMargin = .055f;
         private static readonly object BuildLock = new object();
         private static readonly Grid Coarse = new Grid(10);
         private static readonly Grid Fine = new Grid(18);
         private static volatile Catalog library;
-        private static volatile Position hint;
-
-        private sealed class Position
-        {
-            internal int Width, Height, X, Y, Size, Age;
-        }
 
         private sealed class Template
         {
@@ -135,7 +131,7 @@ namespace HexDesk
         {
             // Fixed work area in 720-height coordinates, relative to bottom center.
             double scale = height/720.0;
-            int left = width/2 - (int)(332*scale), top = height - (int)(H*scale);
+            int left = width/2 - (int)(LeftOffset*scale), top = height - (int)(H*scale);
             int samples = (int)scale, count = (int)Math.Ceiling(W*scale);
             if (left < 0 || left + count > width || top < 0) return null;
             var patch = new float[W*H];
@@ -162,7 +158,18 @@ namespace HexDesk
             }
             float min=255, max=0;
             foreach (float f in patch) { if (f<min) min=f; if (f>max) max=f; }
-            return max-min >= 10 ? patch : null;
+            if (max - min < 10) return null;
+            // Balance the 3x3 averaging used on reference images. This reduces
+            // sensitivity to pixel phase when the game scales a small sprite.
+            var smooth = (float[])patch.Clone();
+            for (int y=1; y<H-1; y++)
+            for (int x=1; x<W-1; x++)
+            {
+                int i = y*W+x;
+                smooth[i] = (patch[i]*4 + 2*(patch[i-1]+patch[i+1]+patch[i-W]+patch[i+W])
+                    + patch[i-W-1]+patch[i-W+1]+patch[i+W-1]+patch[i+W+1])/16;
+            }
+            return smooth;
         }
 
         private static float Dot(float[] p, float[] q)
@@ -173,32 +180,33 @@ namespace HexDesk
             return sum;
         }
 
-        private static void Search(float[] patch, Template[] items, Hit[] scores, Position local)
+        private static void Search(float[] patch, Template[] items, Hit[] scores, bool refine)
         {
-            bool refine = local == null;
+
             Grid grid = refine ? Fine : Coarse;
             var v = new float[grid.X.Length];
             int moves = refine ? 1 : 3;
-            int runs = refine ? Math.Min(18, scores.Length) : 1;
+            int runs = refine ? Math.Min(Shortlist, scores.Length) : 1;
             for (int s=0; s<runs; s++)
             {
                 var seed = scores[s];
                 if (refine && seed.Value <= 0) break;
-                bool narrow = !refine && local.Size != 0;
-                int cx = refine ? seed.X : local.X;
-                int cy = refine ? seed.Y : local.Y;
-                int size = refine ? seed.Size : Math.Max(34,Math.Min(106,local.Size));
+                int size = seed.Size;
+                int cx = seed.X;
+                int cy = seed.Y;
                 if (refine) scores[s].Value = 0;
-                int d0 = refine ? size-7 : narrow ? Math.Max(34, size-6) : 34;
-                int d1 = refine ? size+7 : narrow ? Math.Min(106, size+6) : 106;
-                for (int d=d0; d<=d1; d+= refine ? 2 : 6)
+                int d0 = refine ? size-7 : 34;
+                int d1 = refine ? size+7 : 106;
+                for (int d=d0; d<=d1; d+= refine ? 1 : 6)
                 {
                     int[] offsets = grid.Offsets[d];
                     int r = (int)Math.Ceiling(.37*d);
-                    int x0 = Math.Max(r, refine || narrow ? cx-4 : 35);
-                    int y0 = Math.Max(r, refine || narrow ? cy-4 : 30);
-                    int x1 = Math.Min(W-r-1, refine || narrow ? cx+4 : W-25);
-                    int y1 = Math.Min(H-r-1, refine || narrow ? cy+4 : H-21);
+                    // Bound displacement by icon size as well as by absolute
+                    // position: a small detail far along the HUD is not a face.
+                    int x0 = Math.Max(Math.Max(r, LeftOffset - 5*d), refine ? cx-4 : 40);
+                    int y0 = Math.Max(Math.Max(r, H - (int)(1.6*d)), refine ? cy-4 : 42);
+                    int x1 = Math.Min(Math.Min(W-r-1, LeftOffset - (int)(1.45*d)), refine ? cx+4 : W-25);
+                    int y1 = Math.Min(H-r-1, refine ? cy+4 : H-21);
                     for (int y=y0; y<=y1; y+=moves)
                     for (int x=x0; x<=x1; x+=moves)
                     {
@@ -221,6 +229,20 @@ namespace HexDesk
 
         private static int Compare(Hit a, Hit b) { return b.Value.CompareTo(a.Value); }
 
+        // Include all heroes at the winning geometry, even if a close rival
+        // missed the coarse shortlist or was refined somewhere else.
+        private static float RunnerUp(float[] patch, Template[] items, Hit best, float other)
+        {
+            if (best.Value <= 0) return 0;
+            int[] offsets = Fine.Offsets[best.Size];
+            var v = new float[offsets.Length];
+            for (int j=0; j<v.Length; j++) v[j] = patch[best.Y*W + best.X + offsets[j]];
+            if (!Normalize(v)) return best.Value;
+            for (int i=0; i<items.Length; i++)
+                if (i != best.Index) other = Math.Max(other, Dot(v, items[i].Large));
+            return other;
+        }
+
         internal static int Match(IntPtr bgra, int width, int height, int stride, out float score, out float margin)
         {
             score = margin = 0;
@@ -233,37 +255,23 @@ namespace HexDesk
                 if (patch == null) return 0;
                 Template[] items = Templates();
                 if (items == null) return 0;
-                // The hint contains only recent geometry. Re-evaluate every hero on
-                // current pixels and retry the full region if a local check fails.
-                Position previous = hint;
-                bool nearby = previous != null && previous.Width == width &&
-                              previous.Height == height && previous.Age < 7;
-                do
-                {
-                    var scores = new Hit[items.Length];
-                    for (int i=0; i<scores.Length; i++) scores[i].Index = i;
-                    Search(patch, items, scores, nearby ? previous : new Position());
-                    Array.Sort(scores, Compare);
-                    Search(patch, items, scores, null);
-                    Array.Sort(scores, 0, Math.Min(18, scores.Length), Comparer<Hit>.Create(Compare));
-                    var best = scores[0];
-                    score = Math.Min(1, best.Value);
-                    margin = Math.Max(0, score - scores[1].Value);
-                    if (score >= MinScore && margin >= MinMargin)
-                    {
-                        hint = new Position { Width=width, Height=height, X=best.X, Y=best.Y,
-                            Size=best.Size, Age=nearby ? previous.Age+1 : 0 };
-                        return items[best.Index].Id;
-                    }
-                    if (!nearby) break;
-                    nearby = false;
-                } while (true);
-                hint = null;
+                // Recompute the same search space every time. A previous frame
+                // must never hide an alternative or inflate the confidence gap.
+                var scores = new Hit[items.Length];
+                for (int i=0; i<scores.Length; i++) scores[i].Index = i;
+                Search(patch, items, scores, false);
+                Array.Sort(scores, Compare);
+                Search(patch, items, scores, true);
+                Array.Sort(scores, 0, Math.Min(Shortlist, scores.Length), Comparer<Hit>.Create(Compare));
+                var best = scores[0];
+                score = Math.Min(1, best.Value);
+                margin = Math.Max(0, score - RunnerUp(patch, items, best, scores[1].Value));
+                if (score >= MinScore && margin >= MinMargin)
+                    return items[best.Index].Id;
             }
             catch (Exception)
             {
                 score = margin = 0;
-                hint = null;
             }
             return 0;
         }

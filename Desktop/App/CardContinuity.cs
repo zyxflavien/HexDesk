@@ -4,10 +4,41 @@ using System.Linq;
 
 namespace HexDesk
 {
+    // This path accepts neither a hero ID nor a plan. Until identity is confirmed
+    // the only content is a current-frame card name and an explicit short prompt.
+    internal static partial class OverlayLayout
+    {
+        internal static System.Collections.Generic.List<Strip> PendingIdentity(Size size, Scene scene,int hits)
+        {
+            var empty=new System.Collections.Generic.List<Strip>();
+            if (size.Width<480 || size.Height<270 || scene==null || scene.Shop || scene.PracticeSurface ||
+                scene.Heroes.Count!=0 || scene.Cards.Count<2 || scene.Cards.Count>4 ||
+                (scene.Partial==null?scene.Cards.Count<3:!scene.Partial.Valid(scene,size.Width,size.Height))) return empty;
+            var cards=scene.Cards.OrderBy(c=>c.X).ToArray();
+            if (cards.Select(c=>c.Id).Distinct().Count()!=cards.Length ||
+                cards.Any(c=>!(c.X>.04f && c.X<.96f && c.Y>.04f && c.Y<.84f) ||
+                    !Book.Augments.Any(a=>a.Id==c.Id && a.Name==c.Label))) return empty;
+            float pitch=(scene.Partial==null?cards.Zip(cards.Skip(1),(a,b)=>b.X-a.X).Min():scene.Partial.Pitch)*size.Width;
+            int width=(int)Math.Min(Math.Min(.86f*pitch,.40f*size.Height),
+                1.95f*size.Width*Math.Min(cards[0].X,1-cards.Last().X));
+            if (width<112) return empty;
+            float scale=Math.Min(2.6f,width/184f);
+            int height=(int)Math.Ceiling(56*scale);
+            int y=(int)((cards.Min(c=>c.Y)+.025f)*size.Height)-height;
+            if (y<3) return empty;
+            string hint=hits<0?"请手选英雄":hits==0?"英雄待认 · 可手选":"头像 "+hits+"/3 · 可手选";
+            bool near=scene.Status.Contains("近似");
+            return cards.Select(card=>new Strip {
+                Area=new Rectangle((int)(card.X*size.Width-width/2f),y,width,height),
+                Scale=scale, Lines=new[]{card.Label,near?"近似 · 可手选英雄":hint}
+            }).ToList();
+        }
+    }
+
     // Geometry is short lived. No result or score may be repainted on a miss.
     internal sealed class CardContinuity
     {
-        internal const int PollMs=550, RetryMs=180, LifeMs=3000, DisplayMs=4500;
+        internal const int PollMs=550, RetryMs=180, LifeMs=3000, DisplayMs=4500, PartialMs=1500;
         private WindowTarget owner;
         private Rectangle area;
         private long deadline,fullUntil,pairUntil;
@@ -31,7 +62,7 @@ namespace HexDesk
                 frame.Width==bounds.Width && frame.Height==bounds.Height;
             geometryOnly=scene.Status.Contains("近似");
             noticeAllowed=safe && source.MatchClient && frame.CardLayout==layout;
-            cards=safe && layout==3 && (!geometryOnly || noticeAllowed)?scene.Cards.Select(Clone).ToArray():null;
+            cards=safe && (!geometryOnly || noticeAllowed)?scene.Cards.Select(Clone).ToArray():null;
             fullUntil=now+LifeMs;
             return deadline=now+DisplayMs;
         }
@@ -56,39 +87,81 @@ namespace HexDesk
         {
             expiry=0;
             if (cards==null || now>=Math.Max(fullUntil,pairUntil) ||
-                (f.CardLayout!=0 && f.CardLayout!=3) || pair.Partial==null ||
+                (f.CardLayout!=0 && f.CardLayout!=layout) || pair==null || pair.Partial==null ||
+                pair.Partial.Columns!=layout || pair.Partial.Independent || pair.Cards.Count<2 || pair.Cards.Count>=layout ||
                 !pair.Partial.Valid(pair,f.Width,f.Height)) return false;
-            int[] slots=new int[3];
+            int[] slots=new int[layout];
             foreach (var hit in pair.Cards)
             {
                 int slot=Array.FindIndex(cards,c=>Math.Abs(c.X-hit.X)<=.0181f);
-                if (slot<0 || slots[slot]!=0 || (geometryOnly && (f.CardLayout!=3 || cards[slot].Id!=hit.Id))) return false;
+                if (slot<0 || slots[slot]!=0 || (geometryOnly && (f.CardLayout!=layout || cards[slot].Id!=hit.Id))) return false;
                 slots[slot]=hit.Id;
             }
-            if (now>=fullUntil && (f.CardLayout!=3 || pairSlots==null || !pairSlots.SequenceEqual(slots))) return false;
+            if (now>=fullUntil && (f.CardLayout!=layout || pairSlots==null || !pairSlots.SequenceEqual(slots))) return false;
             pairSlots=slots;
             misses=0;
-            pairUntil=f.CardLayout==3?now+LifeMs:fullUntil;
+            pairUntil=f.CardLayout==layout?now+LifeMs:fullUntil;
             expiry=deadline=pairUntil;
             return true;
         }
         internal static bool Ambiguous(Scene scene)
         {
             return scene!=null && scene.Cards.Count==0 && scene.Owned.Count==0 && scene.Heroes.Count==0 && !scene.Shop &&
-                (scene.Status=="画面中未识别到文字" || scene.Status=="未确认场景，请手动核对");
+                (scene.Status=="画面中未识别到文字" || scene.Status=="未确认场景，请手动核对" ||
+                    scene.Status=="同名卡标点未确认，请手动核对");
         }
         internal bool Current(WindowTarget source,Rectangle bounds,long now)
         {
             return owner!=null && owner==source && area==bounds && now<deadline;
         }
-        internal bool Rechecking(WindowTarget source,Rectangle bounds,ScanFrame f,Scene scene,long now,out int delay)
+        internal bool AcceptCurrent(WindowTarget source,Rectangle bounds,ScanFrame f,Scene partial,long now,out long expiry)
         {
-            delay=RetryMs;
-            if (!Current(source,bounds,now) || !noticeAllowed || f.CardLayout!=layout ||
-                f.Width!=bounds.Width || f.Height!=bounds.Height || !Ambiguous(scene) ||
-                !VisionService.SafeRefresh(f)) return false;
-            // Do not renew deadline from layout alone, even for identical frames.
+            expiry=0;
+            if(source==null || !source.MatchClient || f.Width!=bounds.Width || f.Height!=bounds.Height ||
+                (f.CardLayout!=3 && f.CardLayout!=4) || partial==null || partial.Partial==null ||
+                !partial.Partial.Independent || partial.Partial.Columns!=f.CardLayout ||
+                partial.Cards.Count<2 || partial.Cards.Count>=f.CardLayout || !partial.Partial.Valid(partial,f.Width,f.Height))
+                return false;
+            // Independent evidence is sufficient only for this frame. Retire
+            // all earlier geometry and never make an incomplete row an anchor.
+            Clear();
+            owner=source;area=bounds;layout=f.CardLayout;noticeAllowed=true;
+            expiry=deadline=now+PartialMs;
+            return true;
+        }
+
+        // A fresh native layout can support a text-only notice. A lone cold
+        // layout gets one quick rescan first, never a score or an inferred name.
+        internal bool WatchLayout(WindowTarget source,Rectangle bounds,ScanFrame f,Scene scene,long now,
+            out long expiry,out int delay)
+        {
+            expiry=0;delay=RetryMs;
+            if (source==null || !source.MatchClient || !Ambiguous(scene) || f.Width!=bounds.Width ||
+                f.Height!=bounds.Height || !VisionService.SafeRefresh(f))
+                return false;
+            bool text=f.CardText.Any(s=>!string.IsNullOrWhiteSpace(s.Text));
+            int columns=f.CardLayout;
+            if(columns==0 && text)
+            {
+                // This may justify a retry notice only. Never infer the actual card layout for matching.
+                var supported=f.IconScores.Where(p=>p.Value!=null && p.Value.Values.Any(x=>x>=.80f && x<=1))
+                    .GroupBy(p=>p.Key/10).Where(g=>g.Count()>=2).Select(g=>g.Key).ToArray();
+                if(supported.Length==1) columns=supported[0];
+            }
+            if(columns!=3 && columns!=4) return false;
+            bool repeat=Current(source,bounds,now) && layout==columns && noticeAllowed;
+            if (!repeat)
+            {
+                Clear();
+                owner=source;area=bounds;layout=columns;noticeAllowed=true;
+            }
             if (++misses>3) delay=PollMs;
+            bool evidence=text ||
+                f.IconScores.Any(p=>p.Key/10==layout && p.Value!=null && p.Value.Values.Any(x=>x>=.80f && x<=1));
+            // Expiry here belongs only to a scoreless strip. Neither fullUntil
+            // nor pairUntil can be extended by a sequence of unreadable frames.
+            deadline=now+PartialMs;
+            if (repeat || evidence) expiry=deadline;
             return true;
         }
     }

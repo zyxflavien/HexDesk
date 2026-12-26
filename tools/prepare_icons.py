@@ -1,4 +1,4 @@
-"""Optional offline build step for locally licensed augment icons.
+"""Optional offline build step for augment cards and bottom HUD icons.
 
 Run python -B tools/prepare_icons.py with Pillow 9.1 or later, then rebuild.
 Use cache/snapshot.json and cache/<version>/augments.json from the data build.
@@ -6,8 +6,9 @@ Each index entry has a positive integer id and a relative icon path under
 icons/ in that version directory. Supply the entire indexed set of square
 PNG or WebP files. A 64-digit hexadecimal filename stem must match SHA-256.
 
-Keep the generated Desktop/Portrait/LocalIcons.cs private. Regenerate it
-when the snapshot changes, or remove it and rebuild to disable matching.
+Supply only icons you are allowed to use. Keep the generated
+Desktop/Portrait/LocalIcons.cs private. Regenerate it when upgrading or
+changing snapshots, or remove it and rebuild to disable both matchers.
 """
 
 import hashlib
@@ -139,7 +140,8 @@ def write_source(patterns):
     try:
         with tmp:
             tmp.write(HEADER + "\n")
-            tmp.write("""using System.Collections.Generic;
+            tmp.write("""using System;
+using System.Collections.Generic;
 
 namespace HexDesk
 {
@@ -149,17 +151,35 @@ namespace HexDesk
         {
             static partial void AddLocalIcons(List<Pattern> patterns)
             {
+                LocalIconSource.Visit((ids, blue, green, levels) =>
+                    AddPattern(patterns, ids, blue, green, levels));
+            }
+        }
+    }
+
+    internal static partial class HudAugments
+    {
+        static partial void AddLocalModels(Action<int[], int, int, byte[]> add)
+        {
+            LocalIconSource.Visit(add);
+        }
+    }
+
+    internal static class LocalIconSource
+    {
+        internal static void Visit(Action<int[], int, int, byte[]> add)
+        {
 """)
             for _, tint, levels, ids in patterns:
                 members = ", ".join(map(str, sorted(ids)))
                 blue, green = map(round, tint)
-                tmp.write(f"                AddPattern(patterns, new int[] {{ {members} }}, "
+                tmp.write(f"            add(new int[] {{ {members} }}, "
                           f"{blue}, {green}, new byte[] {{\n")
                 for start in range(0, len(levels), SIDE):
                     line = ", ".join(map(str, levels[start:start+SIDE]))
-                    tmp.write(f"                    {line},\n")
-                tmp.write("                });\n")
-            tmp.write("            }\n        }\n    }\n}\n")
+                    tmp.write(f"                {line},\n")
+                tmp.write("            });\n")
+            tmp.write("        }\n    }\n}\n")
         Path(tmp.name).replace(OUTPUT)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
@@ -170,7 +190,7 @@ def main():
     patterns = templates(groups)
     write_source(patterns)
     print(f"Generated {len(patterns)} local templates for {sum(map(len, groups.values()))} IDs.")
-    print("Rebuild to use them. Keep LocalIcons.cs out of source control.")
+    print("Rebuild for card and HUD matching. Keep LocalIcons.cs out of source control.")
 
 
 if __name__ == "__main__":
