@@ -1,0 +1,54 @@
+# HexDesk 本地 Agent 安装指南
+
+适用于用户请你在自己的 Windows 电脑上安装或排查海斗助手。目标是交付能打开的程序目录。只要用户已有可用版本，就先检查它，无需重新下载。普通用户看 [README](README.md)。
+
+## 先确认现状
+
+- 用 PowerShell，在包含 `Desktop` 和 `tools` 的项目根目录执行。需要 Windows 10 或 11 x64。不要在 ZIP 预览里运行，也不要使用管理员权限启动客户端。
+- 如果用户有完整程序目录，直接对其中的 `海斗助手.exe` 做下面的安装检查。不要单独移动 EXE。更新或重装时保留原目录，在新解压的副本里操作，避免覆盖可用版本或本地修改。
+- 如果下载的是旧版源码，可能没有「一键安装.cmd」。有 `tools/refresh.py` 和 `Desktop/build.cmd` 即可按下文安装。用户双击用的脚本会等待按键，Agent 请直接运行下列命令。
+
+## 检查依赖
+
+```powershell
+[Environment]::Is64BitOperatingSystem
+python -I -B -c "import sys; print(sys.version); sys.exit(sys.version_info < (3,10))"
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vswhere) {
+    & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.Component.MSBuild -property installationPath
+}
+(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release
+```
+
+需要 Python 3.10+、.NET Framework 4.8 或更高（Release 至少 528040）、MSVC x64、MSBuild、Roslyn、Windows SDK 和 C++/WinRT。没有 VS 安装路径时检查是否已安装「使用 C++ 的桌面开发」。[Python](https://www.python.org/downloads/windows/) 和 [微软生成工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 均有官方安装入口。缺少系统组件时说明影响和安装范围，按用户授权处理。不要关闭安全软件或添加排除项。
+
+## 在新副本中安装
+
+仅在用户允许联网且有权使用相应数据时准备固定版。已有可信快照就直接构建。数据来自 `lolveyra.cn` 的统计接口和 Riot Data Dragon，详见 [数据说明](DATA.md) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。不要下载或运行第三方游戏助手。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+if (-not (Test-Path -LiteralPath '.\cache\snapshot.json' -PathType Leaf)) {
+    python -I -B tools/refresh.py --baseline
+    if ($LASTEXITCODE -ne 0) { throw '数据准备失败，停止安装' }
+}
+& '.\Desktop\build.cmd'
+if ($LASTEXITCODE -ne 0) { throw '构建失败，保留原程序' }
+```
+
+构建工具自动执行安装检查。客户端运行时离线。只有用户要求更新统计时才按 [DATA.md](DATA.md) 操作。下载失败或数据不一致时保留旧版，不要跳过校验、拼接数据或改写占比。
+
+## 验证并交付
+
+在项目根目录执行。检查已安装的程序时，把第一行换成实际 EXE 的完整路径。
+
+```powershell
+$exe = (Resolve-Path -LiteralPath '.\Desktop\out\海斗助手.exe' -ErrorAction Stop).Path
+$result = Start-Process -FilePath $exe -ArgumentList '--check-install' -WindowStyle Hidden -Wait -PassThru
+if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.ExitCode)" }
+"安装检查通过 $exe"
+```
+
+- **失败时**　2 检查英雄和卡牌数据，3 检查同目录配置与 README，4 检查 x64 的 `HexCapture.dll` 及其依赖，5 检查 `arsenal` 目录。其他错误查看第一条失败提示。只报告必要且脱敏的信息。
+- **通过后**　给用户实际 EXE 路径和一句操作说明「进入对局后，打开捕获设置，刷新列表，选对局窗口，点绑定并开启自动」。安装检查不验证显卡捕获、简体中文 OCR 或实际对局。不要声称实战已验证。
+- **隐私**　安装无需启动游戏、绑定窗口、抓图或读取战绩。不要上传画面、日志、用户目录、凭据、缓存、生成文件或编译产物。不得注入、读取游戏内存或模拟游戏输入。
