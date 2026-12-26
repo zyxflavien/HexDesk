@@ -1,0 +1,853 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using static HexDesk.Ink;
+
+namespace HexDesk
+{
+    internal sealed partial class Desk
+    {
+        private const int OnceKey=210, AutoKey=211;
+        private const int PickKey=220,FreshOfferMs=1800;
+        private readonly Button pickSwitch;
+        private bool pickEnabled;
+        private int registeredColumns;
+        private int[] offer=new int[0];
+        private long offerUntil;
+        private int offerHero,offerRound;
+        private readonly Timer timer=new Timer { Interval=100 };
+        private readonly Stopwatch clock=Stopwatch.StartNew();
+        private readonly Canvas settings=new Canvas();
+        private readonly OverlayWindow overlay=new OverlayWindow();
+        private readonly ComboBox sources=new ComboBox();
+        private readonly Label targetLabel, resultLabel, keyLabel, contextLabel, countLabel, recentManual, recentAuto, lastRecognized;
+        private readonly Button autoButton, speed, showOverlay;
+        private Practice practice;
+        private WindowTarget target;
+        private bool automatic, busy, show=true, inFront, onceBound, autoBound, closing;
+        private int interval=2500;
+        private volatile int generation;
+        private long next, expires, pending;
+        private Rectangle lastBounds;
+        private readonly CardContinuity continuity=new CardContinuity();
+        private Rectangle readingArea;
+        private int readingVersion=-1;
+        private string lastApplied="";
+        private int manualCount,autoCount,fullCount,pairCount,incompleteCount,noCardCount,shopCount,lostCount,faultCount;
+        private bool readingManual;
+        private readonly Button selfSwitch,retrySelf;
+        private readonly Label selfHint;
+        private bool autoSelf=true;
+        private int candidateHero,heroHits;
+        private long heroAt;
+        private Rectangle heroArea;
+        private bool NeedsSelf => autoSelf && !query.Confirmed && target!=null && target.MatchClient;
+        private void ForgetEvidence()
+        {
+            candidateHero=heroHits=0;
+            heroAt=0; heroArea=Rectangle.Empty;
+        }
+        private void ToggleSelf()
+        {
+            autoSelf=!autoSelf;
+            CancelScan(); next=0;
+            State(autoSelf?"已开启头像识别。已确认的英雄不会被覆盖。":"已关闭头像识别。当前英雄保留，仍可手选。");
+        }
+        private void CorrectSelf()
+        {
+            SwitchPage(0);
+            query.FocusHero();
+            Say("左侧点选本人英雄或搜索后回车。手选会锁定，保留轮次、候选和已选。");
+        }
+        private void RetrySelf()
+        {
+            if (target==null || !target.MatchClient || !autoSelf) return;
+            if (query.Confirmed) query.ForgetHero(); else CancelScan();
+            next=0;
+            State("已解除英雄锁定。"+(automatic?"切回游戏后重新识别。":"请开启自动监测或连续单次识别。"));
+        }
+        private void SelfStatus()
+        {
+            selfSwitch.Text="自动认英雄 · "+(autoSelf?"开":"关");
+            Mark(selfSwitch,autoSelf);
+            retrySelf.Enabled=autoSelf && target!=null && target.MatchClient;
+            selfHint.ForeColor=query.Confirmed?Mint:Gold;
+            selfHint.Text=query.Confirmed?query.Identity+"    /    已锁定，纠正时保留本局":
+                !autoSelf?"未确认本人，请手选英雄":
+                target==null?"未确认本人 · 绑定对局窗口后比对局内头像":
+                !target.MatchClient?"仅对局窗口支持自动认英雄":
+                !inFront?"等待游戏前台 · 未确认前不显示本人胜率":
+                "头像复核 "+heroHits+" / 3    ·    未确认时可手选";
+        }
+        private static readonly string[] NonMatchMarkers={
+            "选择英雄","英雄选择","选择你的英雄","备战席","锁定英雄","点击锁定","重新随机选择",
+            "对手正在","正在选用","蓝方阵营","红方阵营","交换英雄","待选英雄","英雄禁用",
+            "接受对局","寻找对局","进入队列","组队大厅","开始游戏","房间设置","准备就绪",
+            "模拟卡面","海斗助手","逐卡重随","切换张数","对局结算","再来一局","游戏结束",
+            "计分板","记分板","对战面板","装备商店","道具商店","物品商店"
+        };
+        private static bool MayReadHud(ScanFrame f)
+        {
+            if (f.Bench.Count!=0 || f.Lines.Count>1024 || !string.IsNullOrEmpty(f.Error)) return false;
+            foreach (var line in f.Lines)
+            {
+                if (line==null || line.Text==null) return false;
+                string text=line.Text.Replace(" ","");
+                if (NonMatchMarkers.Any(text.Contains)) return false;
+            }
+            return true;
+        }
+        private static bool MayUseHud(Scene scene)
+        {
+            return scene!=null && !scene.Shop && scene.Heroes.Count==0 && !scene.PracticeSurface &&
+                !scene.Status.Contains("冲突") && !scene.Status.Contains("选人") && !scene.Status.Contains("异常");
+        }
+        private void ObserveSelf(ScanFrame f,Scene scene,Rectangle area,long now)
+        {
+            if (!NeedsSelf || !inFront || !MayUseHud(scene) || !MayReadHud(f) ||
+                f.SelfHero<=0 || !(f.SelfScore>=.87f && f.SelfScore<=1 && f.SelfMargin>=.055f && f.SelfMargin<=1) ||
+                !Book.Heroes.Any(x=>x.Id==f.SelfHero))
+            {
+                ForgetEvidence();return;
+            }
+            if (candidateHero!=f.SelfHero || heroArea!=area || now-heroAt>12000) heroHits=0;
+            candidateHero=f.SelfHero;heroArea=area;heroAt=now;
+            if (++heroHits<3) return;
+            updatingFromScan=true;
+            try { query.AcceptPortrait(candidateHero); }
+            finally { updatingFromScan=false; }
+            ForgetEvidence();
+            lastApplied="";
+        }
+        private readonly AutoRound tracker=new AutoRound();
+        private readonly Button follow,fixedRound;
+        private readonly Button[] roundButtons=new Button[5];
+        private readonly Label roundHint;
+        private readonly Canvas matchPanel;
+        private readonly Button matchButton;
+        private readonly Label matchCaption;
+        private readonly Label[] matchScores=new Label[4];
+        private bool showingMatches;
+        private bool autoRounds=true,seeded,updatingFromScan;
+        private int startRound=1;
+        private bool Tracking => autoRounds && automatic && target!=null && !target.Synthetic;
+
+        private void ResetRounds()
+        {
+            tracker.Reset();
+            seeded=false;
+            startRound=1;
+            if (Tracking) StartRounds();
+        }
+        private void StartRounds()
+        {
+            if (!Tracking || seeded) return;
+            tracker.Seed(startRound);
+            seeded=true;
+            if (query.Round!=tracker.Round) query.SetRound(tracker.Round);
+        }
+        private void InterruptRounds()
+        {
+            ForgetEvidence();
+            if (seeded) tracker.LostFocus(clock.ElapsedMilliseconds);
+        }
+        private void SetFollow(bool value)
+        {
+            if (value==autoRounds) return;
+            autoRounds=value;
+            ChooseRound(value && query.Round==0?1:query.Round);
+        }
+        private void ChooseRound(int round)
+        {
+            ledger.Interrupt();
+            if (round==0) autoRounds=false;
+            tracker.Reset();
+            seeded=false;
+            startRound=Math.Max(1,round);
+            query.SetRound(round);
+            StartRounds();
+            next=0;
+            State(autoRounds?"已设置起点。开启自动监测后按画面推测，可随时纠正。":
+                "已固定"+(round==0?"全轮汇总":"第 "+round+" 轮")+"，自动监测开关不变。");
+        }
+        private void ObserveRound(ScanFrame f,Scene scene,long now)
+        {
+            if (!Tracking || !inFront) return;
+            tracker.Observe(f,scene,now);
+            if (tracker.Round==query.Round) return;
+            continuity.Clear();
+            updatingFromScan=true;
+            try { query.SetRound(tracker.Round); }
+            finally { updatingFromScan=false; }
+        }
+
+        private void UpdateContext()
+        {
+            SelfStatus();
+            contextLabel.Text=(query.Confirmed || target==null || target.Synthetic?query.Identity:"本人未确认")+"    /    "+(query.Round==0?"全轮次":"第 "+query.Round+" 轮")+
+                "    /    已选 "+query.Owned.Length+" 张    /    "+(show?"浮窗开":"浮窗关");
+            Mark(follow,autoRounds);
+            Mark(fixedRound,!autoRounds);
+            int marked=autoRounds && !seeded?startRound:query.Round;
+            for(int i=0;i<5;i++) Mark(roundButtons[i],marked==i);
+            roundHint.Text=!autoRounds?"手动固定  ·  "+(query.Round==0?"全轮汇总":"第 "+query.Round+" 轮")+"，监测时保持不变":
+                target!=null && target.Synthetic?"模拟卡面不推进轮次":
+                seeded?(automatic?"自动轮次  /  ":"已暂停  /  ")+tracker.Hint+"    ·    推测可能有误，点「全轮」可退出":
+                "开启自动监测后从第 "+startRound+" 轮开始推测    ·    中途加入可指定起始轮，点「全轮」可退出";
+        }
+        private void Counts()
+        {
+            countLabel.Text=target==null?"绑定后显示识别次数和最近结果。":
+                "手动 "+manualCount+"    自动 "+autoCount+"    完整 "+fullCount+"    两卡 "+pairCount+
+                "    未见卡面 "+noCardCount+"    卡面未读全 "+incompleteCount+"    商店 "+shopCount+"    失焦 "+lostCount+"    异常 "+faultCount;
+        }
+        private void ResetCounts()
+        {
+            manualCount=autoCount=fullCount=pairCount=incompleteCount=noCardCount=shopCount=lostCount=faultCount=0;
+            recentManual.Text="最近手动    —"; recentAuto.Text="最近自动    —";
+            lastRecognized.Text="";
+            if (showingMatches) ToggleMatches();
+            ShowMatches(null,"");
+            Counts();
+        }
+        private void ToggleMatches()
+        {
+            showingMatches=!showingMatches;
+            countLabel.Visible=recentManual.Visible=recentAuto.Visible=!showingMatches;
+            matchPanel.Visible=showingMatches;
+            matchButton.Text=showingMatches?"返回本次诊断":"查看匹配度";
+        }
+        private void ShowMatches(ScanFrame f,string source)
+        {
+            // The report is anonymous and belongs only to this frame. Never use
+            // presentation text as a signal for recommendations or tracking.
+            string brief=CardFusion.Summary(f);
+            string[] scores=brief.Replace("匹配度 · ","").Split(new[]{" / "},StringSplitOptions.RemoveEmptyEntries);
+            matchCaption.Text=scores.Length==0?"本帧暂无可评估的完整布局。识别三卡或四卡后可在此查看。":
+                source+"  "+DateTime.Now.ToString("HH:mm:ss")+"    每列综合匹配度    /    差为领先次名分值    /    名、文、图分别为标题、说明、图标";
+            for (int i=0;i<matchScores.Length;i++)
+            {
+                string item=i<scores.Length?scores[i]:"";
+                matchScores[i].Text=item;
+                matchScores[i].ForeColor=item.Contains("待核")?Gold:Mint;
+            }
+        }
+        // Only bounded categories and counts. No title, OCR line, frame or history.
+        private void Recent(bool manual,string reason)
+        {
+            if (target==null) return;
+            (manual?recentManual:recentAuto).Text=(manual?"最近手动":"最近自动")+"    "+
+                DateTime.Now.ToString("HH:mm:ss")+"    "+reason;
+            Counts();
+        }
+        private string Floating()
+        {
+            if (target!=null && !target.Synthetic && !query.Confirmed && !overlay.Visible)
+                return "本人未确认，等待头像或手选";
+            return !show?"浮窗已关":overlay.Visible?"浮窗已显示":"未显示浮窗，请核对已选和窗口大小";
+        }
+        private string NoOffer(ScanFrame f,Scene scene)
+        {
+            if (scene.Status.Contains("冲突")) return "场景冲突";
+            if (scene.Status.Contains("选人")) return "选人未确认英雄";
+            if (scene.Status.Contains("异常")) { faultCount++;return "识别结果异常"; }
+            if (f.CardLayout==3 || f.CardLayout==4 || CardFusion.Summary(f).Length!=0 ||
+                (f.CardText.Count>0 && f.IconScores.Values.Any(column=>column!=null && column.Count>0)))
+            {
+                incompleteCount++;
+                return "卡面未读全";
+            }
+            noCardCount++;
+            return "未见卡面，等待候选";
+        }
+        private void Summarize(bool manual,Scene scene)
+        {
+            string reason;
+            if (scene.Cards.Count==2)
+            {
+                pairCount++;
+                reason="仅识别 2 张，缺失位置留空";
+            }
+            else if (scene.Cards.Count>0)
+            {
+                fullCount++;
+                reason="识别 "+scene.Cards.Count+" 张候选"+(scene.Status.Contains("近似")?"，有近似匹配":"");
+            }
+            else if (scene.Shop) { shopCount++; reason="商店"; }
+            else if (scene.Heroes.Count>0) reason="选人，识别 "+scene.Heroes.Count+" 位英雄";
+            else reason="已选 "+scene.Owned.Count+" 张，未确认候选";
+            lastRecognized.Text="上次命中    "+DateTime.Now.ToString("HH:mm:ss")+(manual?"  手动  ":"  自动  ")+reason;
+            Recent(manual,reason+"  ·  "+Floating());
+        }
+
+        private void TogglePickKeys()
+        {
+            pickEnabled=!pickEnabled;
+            ReleaseOffer();
+            pickSwitch.Text=pickEnabled?"Ctrl + Shift + 1–4  记卡 · 开":"快捷记卡 · 关";
+            Mark(pickSwitch,pickEnabled);
+            State(pickEnabled?"精确完整卡面出现后按 Ctrl + Shift + 1–4，按从左到右的位置记卡。请保持卡面直到复核。":
+                "已关闭快捷记卡，仍可在对比页确认已选。");
+        }
+        private void ReleaseOffer()
+        {
+            for(int i=0;i<registeredColumns;i++) Native.UnregisterHotKey(Handle,PickKey+i);
+            registeredColumns=0;offerUntil=0;offer=Array.Empty<int>();
+        }
+        private bool ExactOffer(ScanFrame f,Scene scene,Rectangle bounds,long start)
+        {
+            int n=scene.Cards.Count;
+            if(!pickEnabled || !show || !query.Confirmed || f.CardLayout!=n ||
+                clock.ElapsedMilliseconds-start>=FreshOfferMs || !ReliableDeal(f,scene,bounds)) return false;
+            int[] held=query.Owned;
+            return held.Length<Book.MaxOwned && scene.Cards.All(c=>!held.Contains(c.Id));
+        }
+        private bool ReliableDeal(ScanFrame f,Scene scene,Rectangle bounds)
+        {
+            int n=scene.Cards.Count;
+            if (target==null || !target.MatchClient || !inFront ||
+                f.Width!=bounds.Width || f.Height!=bounds.Height || (f.CardLayout!=0 && f.CardLayout!=n) || (n!=3 && n!=4) ||
+                scene.Shop || scene.PracticeSurface || scene.Partial!=null || scene.Heroes.Count>0 || f.Bench.Count>0 ||
+                scene.Status.Contains("近似") || scene.Status.Contains("冲突") || scene.Status.Contains("演示") ||
+                scene.Status.Contains("未确认")) return false;
+            return scene.Cards.Select(c=>c.Id).Distinct().Count()==n && scene.Cards.All(c=>
+                c.X>0 && c.X<1 && !scene.Owned.Contains(c.Id) &&
+                Book.Augments.Any(a=>a.Id==c.Id && a.Name==c.Label)) &&
+                scene.Cards.Zip(scene.Cards.Skip(1),(a,b)=>a.X<b.X).All(ok=>ok);
+        }
+        private bool OfferCurrent()
+        {
+            Rectangle bounds;
+            return registeredColumns!=0 && pickEnabled && inFront && target!=null && target.MatchClient &&
+                show && overlay.Visible && offerHero==query.Hero.Id && query.Confirmed && offerRound==query.Round &&
+                clock.ElapsedMilliseconds<offerUntil && target.Foreground(out bounds) && bounds==lastBounds;
+        }
+        private void ArmOffer(ScanFrame f,Scene scene,Rectangle bounds,long start)
+        {
+            Rectangle actual;
+            if (!pickEnabled || !overlay.Visible || !ExactOffer(f,scene,bounds,start) ||
+                !target.Foreground(out actual) || actual!=bounds) {ReleaseOffer();return;}
+            int[] ids=scene.Cards.Select(c=>c.Id).ToArray();
+            if (!offer.SequenceEqual(ids)) ReleaseOffer();
+            while(registeredColumns<ids.Length)
+            {
+                if (!Native.RegisterHotKey(Handle,PickKey+registeredColumns,0x4006,Keys.D1+registeredColumns))
+                {
+                    ReleaseOffer();pickEnabled=false;
+                    pickSwitch.Text="记卡键冲突 · 已关";
+                    Mark(pickSwitch,false);
+                    return;
+                }
+                registeredColumns++;
+            }
+            offer=ids;offerHero=query.Hero.Id;offerRound=query.Round;
+            offerUntil=Math.Min(expires,start+FreshOfferMs);
+        }
+        private void ConfirmColumn(int slot)
+        {
+            if (slot<0 || slot>=registeredColumns || !OfferCurrent()) {ReleaseOffer();return;}
+            if (busy || pending!=0) {State("正在识别，请在卡面稳定后重试，或在对比页手选。");return;}
+            // Explicit intent only. Re-read all columns and the same foreground client.
+            Scan(null,lastBounds,true,slot);
+        }
+        private void Register()
+        {
+            onceBound=Native.RegisterHotKey(Handle,OnceKey,0x4006,Keys.F8);
+            autoBound=Native.RegisterHotKey(Handle,AutoKey,0x4006,Keys.F9);
+            keyLabel.Text="Ctrl + Shift + F8  单次短显"+(onceBound?"":"（被占用）")+"      Ctrl + Shift + F9  持续刷新 / 暂停"+(autoBound?"":"（被占用）");
+        }
+        protected override void WndProc(ref Message m)
+        {
+            if(m.Msg==0x02E0 && preferredScale>0 && !layingOut && m.LParam!=IntPtr.Zero)
+            {
+                // WM_DPICHANGED supplies physical outer bounds. Copy before forwarding.
+                var r=new int[4];
+                System.Runtime.InteropServices.Marshal.Copy(m.LParam,r,0,4);
+                var suggested=Rectangle.FromLTRB(r[0],r[1],r[2],r[3]);
+                int dpi=(int)(m.WParam.ToInt64()&65535);
+                base.WndProc(ref m);
+                ApplyMonitor(dpi,Screen.FromRectangle(suggested).WorkingArea,suggested);
+                return;
+            }
+            if((m.Msg==0x007E || m.Msg==0x001A || m.Msg==0x0047) && Visible && TopLevel && !layingOut && preferredScale>0)
+            {
+                base.WndProc(ref m);
+                RefreshMonitor(false);
+                return;
+            }
+            if (m.Msg==0x312 && target!=null)
+            {
+                if (m.WParam.ToInt32()==OnceKey) { RequestOnce(); return; }
+                if (m.WParam.ToInt32()==AutoKey) { ToggleAuto(); return; }
+                int slot=m.WParam.ToInt32()-PickKey;
+                if(slot>=0 && slot<4) {ConfirmColumn(slot);return;}
+            }
+            base.WndProc(ref m);
+        }
+        private void HideOverlay()
+        {
+            ReleaseOffer();
+            continuity.Clear();
+            if (expires!=0 || overlay.Visible) overlay.Clear();
+            expires=0;
+        }
+        private void CancelScan()
+        {
+            ForgetEvidence();
+            if (pending!=0) Recent(true,"切换模式，已取消等待");
+            if (readingVersion==generation) Recent(readingManual,"切换模式，已取消识别");
+            generation++;
+            pending=0; lastApplied="";
+            HideOverlay();
+        }
+        private void Stop(string reason)
+        {
+            CancelScan();
+            if (onceBound) Native.UnregisterHotKey(Handle,OnceKey);
+            if (autoBound) Native.UnregisterHotKey(Handle,AutoKey);
+            onceBound=autoBound=automatic=inFront=false;
+            if (target!=null && !target.Synthetic) ResetRounds();
+            target=null;
+            if (query.Origin==HeroOrigin.Portrait) query.ForgetHero();
+            ResetCounts();
+            sources.Items.Clear(); sources.Text="";
+            if (practice!=null && !practice.IsDisposed) { var old=practice; practice=null; old.Close(); }
+            tools.ResetSession();
+            visibleHeroes=new int[0];
+            benchNote="";
+            if (page==2 && !closing) SyncPanels();
+            lastResult="";
+            autoButton.Text="开启自动";
+            keyLabel.Text="绑定后可用     Ctrl + Shift + F8  单次短显     /     Ctrl + Shift + F9  持续刷新或暂停";
+            targetLabel.Text="未绑定    /    刷新列表，选中游戏窗口，再点「绑定并开启自动」。";
+            State(reason);
+        }
+        private void State(string message)
+        {
+            UpdateContext();
+            state.Text=target==null?"○  离线模式":automatic?(inFront?"● 自动监测中":"◌ 自动等前台"):"● 手动模式";
+            Mark(state,target!=null);
+            if (automatic && !inFront) state.ForeColor=Gold;
+            autoButton.Text=automatic?"暂停自动监测":"开启自动监测";
+            autoButton.BackColor=automatic?Selected:Stroke;
+            autoButton.ForeColor=automatic?Gold:Mint;
+            if (target!=null)
+            {
+                string mode=automatic?(inFront?"自动监测中":"自动已开 · 等待前台"):"手动识别";
+                targetLabel.Text=mode+"    /    "+(target.Synthetic?"模拟卡面":"已绑定窗口 "+target.Handle.ToString("X"))+
+                    (automatic?"    /    无需再按热键，切回目标即可":"    /    可单次识别或开启自动");
+                targetLabel.ForeColor=automatic?Mint:Soft;
+            }
+            else targetLabel.ForeColor=Soft;
+            resultLabel.Text=message;
+            Say(message);
+        }
+        private void Pick()
+        {
+            RefreshChoices(HexDesk.WindowTarget.ListAvailable(Handle));
+        }
+        private static int TitleRank(string value)
+        {
+            if (HexDesk.WindowTarget.MatchTitle(value)) return 0;
+            switch(value)
+            {
+                case "League of Legends":
+                case "英雄联盟":
+                case "英雄联盟客户端": return 1;
+                default: return 2;
+            }
+        }
+        private void RefreshChoices(IEnumerable<WindowTarget> available)
+        {
+            sources.BeginUpdate();
+            try
+            {
+                sources.Items.Clear();
+                foreach (var item in available.OrderBy(x=>TitleRank(x.Caption))) sources.Items.Add(item);
+                // Ranking is not consent. Refreshing never selects or binds a new target.
+                sources.SelectedIndex=-1;
+            }
+            finally { sources.EndUpdate(); }
+            if (target!=null) State("列表已刷新，原绑定和监测模式已保留。仅更换目标时需要重新绑定。");
+            else State(sources.Items.Count==0?"暂无可选窗口。请先还原目标窗口。":"请打开下拉框自行选择目标，再点「绑定并开启自动」。");
+        }
+        private void BindSelected(bool start)
+        {
+            var selection=sources.SelectedItem as WindowTarget;
+            if (selection==null || selection.Synthetic || !selection.CanBind())
+            {
+                State("请刷新列表，在下拉框里选择一个可见、未最小化的窗口。");
+                return;
+            }
+            Bind(selection);
+            if (!selection.SameAs(target)) return;
+            if (start && !automatic) ToggleAuto();
+            else if (start) State("自动已开，无需重复启动。切回目标窗口即可。");
+        }
+        private bool AllowOffline()
+        {
+            if (target==null) return true;
+            SwitchPage(4);
+            State("仍保留当前绑定。若要导入图片、演示或模拟，请先点击「停止并解绑」。");
+            return false;
+        }
+        private void Bind(WindowTarget selected)
+        {
+            if (selected==null || !selected.CanBind()) { State("请刷新并选择有效的窗口。"); return; }
+            if (selected.SameAs(target))
+            {
+                State(automatic?"同一窗口已开启自动。想改为手动，请点「暂停自动监测」。":"同一窗口已绑定，仍为手动模式。");
+                return;
+            }
+            if (!selected.Synthetic) Stop("切换目标");
+            if(selected.MatchClient)
+            {
+                if(matchEnded || (matchWindow!=IntPtr.Zero && matchWindow!=selected.Handle)) query.ResetMatch();
+                matchWindow=selected.Handle;matchEnded=false;
+            }
+            target=selected;
+            if (!selected.Synthetic)
+            {
+                sources.Items.Add(selected);
+                sources.SelectedIndex=0;
+            }
+            Counts();
+            Register();
+            State((onceBound && autoBound ? "" : "部分热键不可用，请用页面按钮。")+"切回目标窗口后按 Ctrl + Shift + F8，或在本页开启自动监测。");
+        }
+        private void Simulate()
+        {
+            if (!AllowOffline()) return;
+            Stop("准备模拟卡面");
+            practice=new Practice(query.Hero.Id,Screen.FromControl(this).WorkingArea);
+            practice.FormClosed+=(s,e)=> { if (practice==s) { practice=null; Stop("模拟已结束，捕获已停止。"); } };
+            practice.Show();
+            Bind(new WindowTarget(practice.Handle,true));
+        }
+        private void RequestOnce()
+        {
+            if (target==null) { State("请先选择并绑定窗口，或打开模拟卡面。"); return; }
+            pending=clock.ElapsedMilliseconds+12000;
+            State(busy?"已排入一次手动识别。请保持目标在前台。":"请在 12 秒内切换到目标窗口，前台确认后识别一次。");
+            Tick();
+        }
+        private void ToggleAuto()
+        {
+            if (target==null) { State("请先选择并绑定窗口。"); return; }
+            CancelScan();
+            automatic=!automatic;
+            next=0;
+            autoButton.Text=automatic?"暂停自动":"开启自动";
+            if (!automatic) { InterruptRounds(); tools.ResetSession(); }
+            else StartRounds();
+            State(automatic?"自动已开，保留候选。"+(pickEnabled?"快捷记卡已开，请核对后按 Ctrl + Shift + 数字。":"快捷记卡关，点「按轮补记」确认实际已选。"):"已暂停自动监测，候选保留，可按轮补记。");
+        }
+        private void Tick()
+        {
+            if (target==null || closing) return;
+            long now=clock.ElapsedMilliseconds;
+            if (!target.Exists()) { if(target.MatchClient) matchEnded=true;Stop("窗口已关闭或标题已变化，已解除绑定。候选保留，可按轮补记。"); return; }
+            Rectangle bounds;
+            bool front=target.Foreground(out bounds);
+            if (registeredColumns!=0 && (!front || bounds!=lastBounds || now>=offerUntil)) ReleaseOffer();
+            if (front && generation==readingVersion && readingArea!=bounds)
+            {
+                Recent(readingManual,"窗口移动或缩放，本次结果已丢弃");
+                InterruptRounds();
+                generation++; lastApplied=""; next=0;
+                HideOverlay();
+            }
+            if (expires!=0 && (now>=expires || !front || bounds!=lastBounds)) HideOverlay();
+            if (pending!=0 && now>pending)
+            {
+                pending=0;
+                string reason=front?"上一帧仍在处理，单次请求已超时":"12 秒内未切回目标，单次请求已取消";
+                Recent(true,reason);
+                State(reason);
+            }
+            if (inFront!=front)
+            {
+                inFront=front;
+                if (!front)
+                {
+                    InterruptRounds();
+                    lostCount++; Counts();
+                    if (readingVersion==generation) Recent(readingManual,"识别时失焦，本帧已丢弃");
+                    generation++; lastApplied="";
+                    State("目标已失焦，浮窗已隐藏。"+(automatic?"切回目标后自动继续。":"切回后可用单次热键。"));
+                }
+                else { next=0; State(automatic?"前台目标已确认。":"已就绪，按 Ctrl + Shift + F8 识别。"); }
+            }
+            if (!inFront || busy || (pending==0 && (!automatic || now<next))) return;
+            bool manual=pending!=0;
+            pending=0;
+            Scan(null,bounds,manual);
+        }
+        private string lastResult="";
+        private void MergeBench(ScanFrame frame,Scene scene)
+        {
+            int[] bench=frame.Bench.Where(id=>Book.Heroes.Any(h=>h.Id==id)).Distinct().ToArray();
+            if (bench.Length>0 && scene.Cards.Count==0 && !scene.Shop)
+            {
+                scene.Heroes=bench.Union(scene.Heroes).ToList();
+                benchNote="备战席头像（请核对）  "+string.Join("、",bench.Select(id=>Book.Heroes.First(h=>h.Id==id).Name));
+                scene.Status=benchNote+"  ·  共 "+scene.Heroes.Count+" 位可见英雄";
+            }
+            else if (scene.Heroes.Count>0) benchNote="";
+        }
+        private async void Scan(string file,Rectangle requested,bool manual=false,int confirmSlot=-1)
+        {
+            int version=generation;
+            var selected=target;
+            bool imported=file!=null;
+            bool requestSelf=!imported && inFront && NeedsSelf;
+            int delay=interval;
+            long start=clock.ElapsedMilliseconds;
+            var claim=confirmSlot<0?null:offer;
+            var anchor=!imported && automatic && show && overlay.Visible && inFront && start<expires ?
+                continuity.Anchor(selected,requested,start):null;
+            if (!imported)
+            {
+                readingVersion=version; readingArea=requested; readingManual=manual;
+                if (manual) manualCount++; else autoCount++;
+                Counts();
+            }
+            busy=true;
+            try
+            {
+                var response=await Task.Run(()=> {
+                    Rectangle rect;
+                    if (!imported && (version!=generation || !selected.Foreground(out rect) || rect!=requested)) return null;
+                    Scene checkedScene=null;
+                    Func<ScanFrame,bool> permission=null;
+                    if (requestSelf)
+                    {
+                        permission=input=>{
+                            Rectangle live;
+                            if (generation!=version || input.Width!=requested.Width || input.Height!=requested.Height ||
+                                !MayReadHud(input) || !selected.Foreground(out live) || live!=requested) return false;
+                            checkedScene=VisionService.Analyze(input);
+                            return MayUseHud(checkedScene) && generation==version &&
+                                selected.Foreground(out live) && live==requested;
+                        };
+                    }
+                    var frame=imported?CaptureService.ReadImage(file):CaptureService.ReadWindow(selected.Handle,permission);
+                    var analysis=string.IsNullOrEmpty(frame.Error)?checkedScene??VisionService.Analyze(frame):null;
+                    bool tryPair=anchor!=null && (frame.CardLayout==0 || frame.CardLayout==3) &&
+                        CardContinuity.Ambiguous(analysis) && frame.Bench.Count==0 &&
+                        frame.Width==requested.Width && frame.Height==requested.Height && frame.Lines.Count>=2;
+                    var pair=tryPair?VisionService.PartialCards(frame,anchor):null;
+                    return new { frame, scene=analysis, pair, tryPair };
+                });
+                if (closing || version!=generation || selected!=target) return;
+                Rectangle currentBounds=Rectangle.Empty;
+                if (!imported && !selected.Exists()) { if(selected.MatchClient) matchEnded=true;Stop("窗口已失效，已解除绑定。候选保留，可按轮补记。"); return; }
+                if (response==null || (!imported && (!selected.Foreground(out currentBounds) || requested!=currentBounds)))
+                {
+                    InterruptRounds();
+                    HideOverlay();
+                    Recent(manual,"目标已移动或失焦，本帧已丢弃");
+                    State("目标位置或前台状态已变化，本帧已丢弃。"); return;
+                }
+                var f=response.frame;
+                var scene=response.scene;
+                string prefix=imported?"图片":selected.Synthetic?"模拟窗口":"窗口";
+                ShowMatches(f,imported?prefix:manual?"手动":"自动");
+                if (scene==null)
+                {
+                    lastResult=prefix+" · "+f.Error;
+                    if (!imported && ErrorPolicy.Classify(f.Error)==CaptureFault.Stop)
+                    {
+                        Stop("识别已停止并解绑。"+lastResult);
+                        return;
+                    }
+                    if (!imported)
+                    {
+                        InterruptRounds();
+                        delay=OnGap(selected,currentBounds,f,null);
+                        faultCount++;
+                        Recent(manual,(f.Error.Contains("超时")?"识别超时":"临时捕获异常")+
+                            (overlay.Visible?"  ·  暂留旧提示":automatic?"  ·  自动继续":"  ·  可再试一次"));
+                    }
+                    State(lastResult); return;
+                }
+                if (!imported && !selected.Synthetic) tools.Observe(f);
+                if (version!=generation) return;
+                MergeBench(f,scene);
+                // Repeat observations are evidence even if the same cards need no UI reload.
+                if (!imported)
+                {
+                    if (requestSelf) ObserveSelf(f,scene,currentBounds,clock.ElapsedMilliseconds);
+                    ObserveRound(f,scene,clock.ElapsedMilliseconds);
+                    if(ReliableDeal(f,scene,currentBounds) && !(Tracking && tracker.Hint.Contains("冲突")))
+                        RecordOffer(scene);
+                }
+                bool unknown=!imported && !selected.Synthetic && !query.Confirmed;
+                if (claim!=null)
+                {
+                    bool valid=claim==offer && confirmSlot<claim.Length && OfferCurrent() &&
+                        ExactOffer(f,scene,currentBounds,start) && claim.SequenceEqual(scene.Cards.Select(c=>c.Id));
+                    ReleaseOffer();
+                    if (valid)
+                    {
+                        int id=claim[confirmSlot];
+                        string name=scene.Cards[confirmSlot].Label;
+                        if(query.Owned.Length>=Book.MaxOwned) {State("已选六张，请先撤销误记。");return;}
+                        query.ToggleOwned(id,query.Round);
+                        next=clock.ElapsedMilliseconds+CardContinuity.PollMs;
+                        Recent(true,"快捷确认已选 · 第 "+(confirmSlot+1)+" 列");
+                        State("已记入「"+name+"」，可在已选栏撤销。助手不会操作游戏。");
+                        return;
+                    }
+                }
+                if (scene.Cards.Count==0) ReleaseOffer();
+                bool usable=scene.Cards.Count>0 || scene.Shop || scene.Heroes.Count>0 || scene.Owned.Count>0;
+                if (!imported && !usable)
+                {
+                    long now=clock.ElapsedMilliseconds;
+                    var pair=response.pair;
+                    long pairExpiry;
+                    if (!unknown && automatic && inFront && show && overlay.Visible && now<expires &&
+                        pair!=null && pair.Cards.Count==2 && !pair.Shop && pair.Heroes.Count==0 && pair.Owned.Count==0 &&
+                        continuity.Anchor(selected,currentBounds,now)!=null &&
+                        selected.Foreground(out currentBounds) && currentBounds==requested &&
+                        continuity.AcceptPartial(f,pair,now,out pairExpiry))
+                    {
+                        // Two freshly read slots are overlay-only. Never copy a missing slot,
+                        // update the comparison model, or extend the original three-card anchor.
+                        overlay.SetPlan(planData,plan,combos);
+                        overlay.Present(currentBounds,pair,query.Hero.Id,query.Round,query.Owned);
+                        expires=pairExpiry;
+                        if (!overlay.Visible) HideOverlay();
+                        delay=CardContinuity.PollMs;
+                        Summarize(manual,pair);
+                        lastResult=prefix+" · "+pair.Status+"，主面板保留上次完整结果。";
+                    }
+                    else
+                    {
+                        string why=NoOffer(f,scene);
+                        lastResult=prefix+" · "+why;
+                        if (response.tryPair)
+                        {
+                            // Failed validation is not a blank observation. A stale
+                            // third column must never be shown over a rerolled card.
+                            HideOverlay(); lastApplied="";
+                            delay=CardContinuity.RetryMs;
+                        }
+                        else delay=OnGap(selected,currentBounds,f,scene);
+                        Recent(manual,why.StartsWith("未见卡面")?why:why+(overlay.Visible?"  ·  暂留旧提示，正在复核":
+                            show?"  ·  无可靠浮窗结果":"  ·  浮窗已关"));
+                    }
+                    State(lastResult); return;
+                }
+                string signature=scene.Shop+"|"+string.Join(",",scene.Cards.Select(a=>a.Id))+"|"+
+                    string.Join(",",scene.Owned)+"|"+string.Join(",",scene.Heroes);
+                if (usable && signature!=lastApplied)
+                {
+                    if (scene.Heroes.Count>0) visibleHeroes=scene.Heroes.ToArray();
+                    if (!unknown && (scene.Cards.Count>0 || scene.Owned.Count>0 || scene.Shop))
+                    {
+                        updatingFromScan=true;
+                        try { query.ApplyScene(scene); }
+                        finally { updatingFromScan=false; }
+                    }
+                    else SyncPanels();
+                    if (imported) SwitchPage(scene.Heroes.Count>0?2:0);
+                }
+                lastApplied=usable?signature:"";
+                if (!imported && usable && (!unknown || scene.Heroes.Count>0) && show &&
+                    selected.Foreground(out currentBounds) && requested==currentBounds)
+                {
+                    bool cards=scene.Cards.Count==3 || scene.Cards.Count==4;
+                    if (!cards || !automatic) continuity.Clear();
+                    lastBounds=currentBounds;
+                    overlay.SetPlan(planData,unknown?null:plan,unknown?Array.Empty<ComboRow>():combos);
+                    overlay.Present(currentBounds,scene,unknown?0:query.Hero.Id,query.Round,query.Owned);
+                    long now=clock.ElapsedMilliseconds;
+                    if (automatic && cards && overlay.Visible)
+                    {
+                        expires=continuity.Confirm(selected,currentBounds,f,scene,now);
+                        delay=CardContinuity.PollMs;
+                    }
+                    else
+                    {
+                        continuity.Clear();
+                        expires=overlay.Visible?now+(automatic?interval+1100:6000):0;
+                    }
+                    ArmOffer(f,scene,currentBounds,start);
+                }
+                else HideOverlay();
+                if (!imported) Summarize(manual,scene);
+                lastResult=prefix+" · "+scene.Status+"   /   "+f.Width+" × "+f.Height+"，"+f.Lines.Count+" 行";
+                if (unknown && scene.Heroes.Count==0)
+                    lastResult+="    ·    本人未确认，等待头像或手选";
+                if (claim!=null) lastResult+="    ·    复核不一致，未记卡";
+                State(lastResult);
+            }
+            catch(Exception ex)
+            {
+                if (!closing && version==generation) Stop("识别已停止。"+ex.Message);
+            }
+            finally
+            {
+                busy=false;
+                readingVersion=-1;
+                if (version==generation)
+                {
+                    if (automatic && NeedsSelf && heroHits>0) delay=Math.Min(delay,450);
+                    next=clock.ElapsedMilliseconds+delay;
+                }
+            }
+        }
+        private int OnGap(WindowTarget selected,Rectangle bounds,ScanFrame frame,Scene scene)
+        {
+            ReleaseOffer();
+            long now=clock.ElapsedMilliseconds;
+            Rectangle actual;
+            bool front=automatic && inFront && show && overlay.Visible && target==selected &&
+                selected.Foreground(out actual) && actual==bounds;
+            bool quick=continuity.CanRetry(selected,bounds,front,now) && now<expires &&
+                (scene==null || CardContinuity.Ambiguous(scene));
+            if (continuity.Bridge(selected,bounds,front,frame,scene,now,ref expires))
+            {
+                lastResult+="  ·  短暂保留上次卡面并快速复核";
+                return CardContinuity.RetryMs;
+            }
+            HideOverlay();
+            lastApplied="";
+            if (automatic) lastResult+="  ·  自动监测仍开启";
+            return quick?CardContinuity.RetryMs:interval;
+        }
+        private void Import()
+        {
+            if (!AllowOffline()) return;
+            if (busy) { State("请在当前识别结束后再导入。"); return; }
+            Stop("导入图片时已停止窗口监测。");
+            using(var file=new OpenFileDialog { Filter="本地图片|*.png;*.jpg;*.jpeg;*.bmp;*.webp",Title="选择本机图片",RestoreDirectory=true })
+                if(file.ShowDialog(this)==DialogResult.OK) { State("正在本机识别图片…"); Scan(file.FileName,Rectangle.Empty); }
+        }
+        private async void CheckSystem()
+        {
+            if (busy || automatic) { State("请暂停监测，等待当前识别完成。"); return; }
+            busy=true;
+            int version=generation;
+            try
+            {
+                State("正在检查系统捕获和 OCR 支持…");
+                string msg=await Task.Run(()=>CaptureService.Diagnostics());
+                if (!closing && version==generation) State(msg);
+            }
+            catch(Exception ex) { if (!closing && version==generation) State(ex.Message); }
+            finally { busy=false; }
+        }
+        private void StartMonitoringUI()
+        {
+            timer.Tick+=(s,e)=>Tick();
+            timer.Start();
+        }
+    }
+}

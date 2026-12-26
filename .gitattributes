@@ -1,0 +1,10 @@
+* text=auto
+*.cs text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.cmd text eol=crlf
+*.md text eol=lf
+*.config text eol=lf
+*.manifest text eol=lf
+LICENSE text eol=lf

@@ -1,0 +1,331 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.RegularExpressions;
+
+namespace HexDesk
+{
+    // One instance per live match. Times are monotonic milliseconds from a single clock.
+    internal sealed class AutoRound
+    {
+        internal int Round { get; private set; }
+        internal string Hint { get; private set; }
+
+        private const long MinRepeat = 350, MaxRepeat = 40000, MinGap = 60000;
+        private const string Subject = @"(?:海克斯(?:强化)?|强化符文|强化|符文)";
+        private const string Selection = @"(?:请?选择" + Subject + "|" + Subject + "选择|" + Subject + ")";
+        private static readonly Regex Heading = new Regex(
+            @"^(?:" + Selection + @"[·:：-]?)?第([1-4一二三四])(?:轮|次)(?:[·:：-]?(?:" + Selection + @"|选择))?$");
+        private static readonly Regex PickCount = new Regex(
+            @"^(?:已选(?:择|取)?|已获得|已拥有)(?:的?" + Subject +
+            @")?[:：]?[(（]?([0-3零一二三])(?:/4|张|个|枚)[)）]?" + Subject + "?$");
+        private static readonly Regex PickLabel = new Regex(
+            @"^(?:已选(?:择|取)?|已获得|已拥有)(?:的?" + Subject + @")[:：]([0-3零一二三])$");
+        private static readonly Regex NonPlay = new Regex(
+            @"^(?:计分板|记分板|对战信息|双方战绩|对战面板|比分板|战绩面板|装备商店|物品商店|所有物品|推荐装备|重新随机|重随|刷新全部|选择强化符文|选择海克斯|请选择强化符文|SCOREBOARD|TAB)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex Kda = new Regex(@"^[0-9]{1,3}/[0-9]{1,3}/[0-9]{1,3}$");
+        private static readonly Regex Spaces = new Regex(@"\s+");
+
+        private long observed, lastCards, firstCards, lastSample, firstSignal, firstPlay, lastPlay;
+        private int samples, signal;
+        private readonly HashSet<int> marks = new HashSet<int>();
+        private bool haveCards, settled, advance;
+        private int[] previous, ownedSignal;
+        private string reason;
+
+        internal AutoRound() { Reset(); }
+
+        internal void Reset()
+        {
+            Round = 0;
+            reason = "全轮 · 缺少轮次依据";
+            Hint = reason;
+            observed = lastCards = -1;
+            haveCards = false;
+            previous = null;
+            ClearPending();
+            ClearGap();
+        }
+
+        internal void Seed(int round)
+        {
+            Reset();
+            if (round < 1 || round > 4) return;
+            Round = round;
+            Hint = reason = "第 " + Round + " 轮 · 指定起点";
+        }
+
+        private void ClearPending()
+        {
+            firstCards = firstSignal = -1;
+            settled = advance = false;
+            signal = 0;
+            ownedSignal = null;
+        }
+
+        private void ClearGap()
+        {
+            lastSample = firstPlay = lastPlay = -1;
+            samples = 0;
+            marks.Clear();
+        }
+
+        internal void LostFocus(long nowMs)
+        {
+            // Neither time spent elsewhere nor an interrupted pair of scans is evidence.
+            observed = Math.Max(observed, nowMs);
+            ClearPending();
+            ClearGap();
+            Hint = reason;
+        }
+
+        private static int Digit(string s)
+        {
+            int n = "零一二三四".IndexOf(s[0]);
+            return n >= 0 ? n : s[0] - '0';
+        }
+
+        private static string Clean(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length > 96) return "";
+            return Spaces.Replace(text, "").Replace('０','0').Replace('１','1').Replace('２','2')
+                .Replace('３','3').Replace('４','4').Replace('／','/');
+        }
+
+        private static bool HeaderArea(ScanFrame f, OcrLine line)
+        {
+            if (line.Width <= 0 || line.Height <= 0 || f.Width <= 0 || f.Height <= 0) return true;
+            double x = (line.X + line.Width * .5) / f.Width, y = (line.Y + line.Height * .5) / f.Height;
+            return x >= .18 && x <= .82 && y >= 0 && y <= .48;
+        }
+
+        // 1..4 = explicit round, 5..8 = explicit selected count + 1,
+        // 9..11 = partial visual estimate for a late start. -1 means contradictory.
+        private static int Evidence(ScanFrame f, Scene scene, int[] cards, out int[] owned)
+        {
+            owned = null;
+            int title = 0, count = 0;
+            foreach (var line in f.Lines)
+            {
+                if (line == null) continue;
+                string t = Clean(line.Text);
+                var h = Heading.Match(t);
+                if (h.Success && HeaderArea(f, line))
+                {
+                    int n = Digit(h.Groups[1].Value);
+                    if (title != 0 && title != n) return -1;
+                    title = n;
+                }
+                var p = PickCount.Match(t);
+                if (!p.Success) p = PickLabel.Match(t);
+                if (!p.Success) continue;
+                int next = Digit(p.Groups[1].Value) + 1;
+                if (count != 0 && count != next) return -1;
+                count = next;
+            }
+            if (title != 0 && count != 0 && title != count) return -1;
+            if (title != 0) return title;
+            if (count != 0) return count + 4;
+            if (scene.Owned == null || scene.Owned.Count < 1 || scene.Owned.Count > 3) return 0;
+            var ids = scene.Owned.Where(id => id > 0 && !cards.Contains(id)).Distinct().OrderBy(id => id).ToArray();
+            if (ids.Length != scene.Owned.Count) return 0;
+            owned = ids;
+            return 8 + ids.Length;
+        }
+
+        private void SamplePlay(ScanFrame f, long now)
+        {
+            // A card layout without a complete title row is not a battle observation.
+            if (f.CardLayout != 0 || (f.CardText != null && f.CardText.Count != 0)) return;
+            if (!haveCards || Round < 1 || Round >= 4 || (lastSample >= 0 && now - lastSample < 2000)) return;
+            int mark = 17, rows = 0, kda = 0;
+            foreach (var line in f.Lines)
+            {
+                if (line == null) continue;
+                string t = Clean(line.Text);
+                if (t.Length == 0) continue;
+                if (NonPlay.IsMatch(t) || Heading.IsMatch(t) || (Kda.IsMatch(t) && ++kda >= 2)) return;
+                // Keep only a transient change marker. No text, coordinates or frames are retained.
+                mark = unchecked(mark * 31 + t.GetHashCode());
+                rows++;
+            }
+            lastSample = now;
+            samples++;
+            if (rows == 0) return;
+            if (firstPlay < 0) firstPlay = now;
+            lastPlay = now;
+            if (marks.Count < 4) marks.Add(mark);
+        }
+
+        private bool NewDeal(int[] ids)
+        {
+            // A reorder, one replacement or a lost fourth slot can all be the same offer.
+            return previous != null &&
+                Math.Min(ids.Length, previous.Length) - ids.Intersect(previous).Count() >= 2;
+        }
+
+        // Only a new offer after a proven play interval can skip the second observation.
+        // Require independent current-frame support in EVERY slot, using client-area coordinates.
+        private bool StrongOffer(ScanFrame f, Scene scene, int evidence)
+        {
+            int n = scene.Cards.Count;
+            string status = scene.Status ?? "";
+            if (f.CardLayout != n || f.Width < 320 || f.Height < 180 || f.Width > 32768 || f.Height > 32768 ||
+                status.Contains("近似") || status.Contains("冲突") || status.Contains("未确认") ||
+                status.Contains("仅识别") || status.Contains("演示") || status.Contains("待核")) return false;
+            if (evidence > 0 && evidence != Round + 1 && evidence != Round + 5 && evidence != Round + 8)
+                return false;
+            if (scene.Owned != null && scene.Owned.Count > 0 &&
+                (scene.Owned.Count != Round || scene.Owned.Distinct().Count() != Round ||
+                 scene.Owned.Any(id => id <= 0 || scene.Cards.Any(c => c.Id == id)))) return false;
+
+            var cards = scene.Cards.OrderBy(c => c.X).ToArray();
+            var han = new int[n];
+            double pitch = .34 * f.Height;
+            if (f.CardText != null)
+            {
+                if (f.CardText.Count > 256) return false;
+                foreach (var line in f.CardText)
+                {
+                    if (line == null || string.IsNullOrEmpty(line.Text) || line.Text.Length > 256 ||
+                        line.X < 0 || line.Width <= 0 || line.Width > f.Width - line.X || line.Height <= 0 ||
+                        line.Y < .42 * f.Height || line.Y + (double)line.Height > .62 * f.Height) continue;
+                    double pos = (line.X + line.Width * .5 - f.Width * .5) / pitch + (n - 1) * .5;
+                    int slot = (int)Math.Round(pos);
+                    if (slot < 0 || slot >= n || Math.Abs(pos - slot) > .41 ||
+                        Math.Abs(pos - slot) * pitch + line.Width * .5 > .17 * f.Height) continue;
+                    han[slot] += line.Text.Count(ch => ch >= 0x3400 && ch <= 0x9fff);
+                }
+            }
+            if (f.IconScores != null && f.IconScores.Keys.Any(k => k < n * 10 || k >= n * 10 + n)) return false;
+            for (int i = 0; i < n; i++)
+            {
+                double cx = f.Width * .5 + (i - (n - 1) * .5) * pitch;
+                if (!(Math.Abs(cards[i].X * f.Width - cx) <= .045 * f.Height)) return false;
+                bool icon = false;
+                Dictionary<int, float> scores;
+                if (f.IconScores != null && f.IconScores.TryGetValue(n * 10 + i, out scores))
+                {
+                    if (scores == null || scores.Any(p => !(p.Value >= 0 && p.Value <= 1))) return false;
+                    float match;
+                    scores.TryGetValue(cards[i].Id, out match);
+                    // Shared icons may tie the title. A strong different winner vetoes the shortcut.
+                    if (scores.Values.Any(s => s >= .80f && s > match)) return false;
+                    icon = match >= .80f && !scores.Values.Any(s => s < match && match - s < .025f);
+                }
+                if (han[i] < 6 && !icon) return false;
+            }
+            return true;
+        }
+
+        internal void Observe(ScanFrame f, Scene scene, long nowMs)
+        {
+            if (nowMs < 0 || nowMs <= observed) return;
+            observed = nowMs;
+            if (f == null || f.Lines == null || f.Lines.Count > 1024 || !string.IsNullOrEmpty(f.Error)
+                || scene == null || scene.Cards == null)
+            {
+                LostFocus(nowMs);
+                return;
+            }
+            if ((scene.Status ?? "").Contains("冲突") ||
+                (scene.Cards.Count > 0 && f.CardLayout != 0 && f.CardLayout != scene.Cards.Count))
+            {
+                ClearPending();
+                ClearGap();
+                Hint = reason + " · 布局或场景冲突";
+                return;
+            }
+            if (scene.Shop || (scene.Heroes != null && scene.Heroes.Count > 0))
+            {
+                ClearPending();
+                Hint = reason;
+                return;
+            }
+
+            var cards = scene.Cards;
+            bool resume = advance && !settled && nowMs - lastCards <= 3500;
+            if (cards.Count == 0)
+            {
+                ClearPending();
+                // A short OCR dropout restarts the stability check, not the entire battle gap.
+                advance = resume;
+                Hint = reason;
+                SamplePlay(f, nowMs);
+                return;
+            }
+            if ((cards.Count != 3 && cards.Count != 4) || cards.Any(c => c == null || c.Id <= 0)
+                || cards.Select(c => c.Id).Distinct().Count() != cards.Count)
+            {
+                // Incomplete detections can be rerolls. Do not accumulate a battle interval across them.
+                ClearPending();
+                ClearGap();
+                Hint = reason;
+                return;
+            }
+
+            var ids = cards.Select(c => c.Id).OrderBy(id => id).ToArray();
+            bool freshGap = false;
+            if (firstCards < 0 || nowMs - lastCards > MaxRepeat)
+            {
+                ClearPending();
+                firstCards = nowMs;
+                bool enoughPlay = nowMs - lastCards >= MinGap && samples >= 6 &&
+                    marks.Count >= 4 && lastPlay - firstPlay >= 20000;
+                advance = haveCards && Round > 0 && Round < 4 && (resume || enoughPlay) && NewDeal(ids);
+                freshGap = advance && enoughPlay;
+                ClearGap();
+            }
+            lastCards = nowMs;
+            int[] owned;
+            int evidence = Evidence(f, scene, ids, out owned);
+            if (evidence != signal || (owned != null && !owned.SequenceEqual(ownedSignal ?? new int[0])))
+            {
+                firstSignal = nowMs;
+                signal = evidence;
+                ownedSignal = owned;
+            }
+            if (evidence < 0)
+            {
+                advance = false;
+                Hint = reason + " · 画面依据冲突";
+                return;
+            }
+            if (freshGap && StrongOffer(f, scene, evidence))
+            {
+                Round++;
+                settled = true;
+                advance = false;
+                previous = ids;
+                Hint = reason = "第 " + Round + " 轮 · 依间隔推测";
+                return;
+            }
+            bool needsEvidence = evidence > 0 && (evidence <= 8 || Round == 0);
+            if (nowMs - firstCards < MinRepeat || (needsEvidence && nowMs - firstSignal < MinRepeat))
+            {
+                Hint = reason + " · 待复核";
+                return;
+            }
+
+            if (evidence > 0 && evidence <= 8)
+            {
+                Round = evidence <= 4 ? evidence : evidence - 4;
+                reason = "第 " + Round + " 轮 · " + (evidence <= 4 ? "画面轮次" : "画面已选数量");
+            }
+            else if (evidence > 8 && Round == 0)
+            {
+                Round = evidence - 7;
+                reason = "第 " + Round + " 轮 · 可见已选推测，可能漏读";
+            }
+            else if (!settled && advance && NewDeal(ids))
+            {
+                Round++;
+                reason = "第 " + Round + " 轮 · 依选卡间隔推测";
+            }
+            settled = haveCards = true;
+            previous = ids;
+            Hint = reason;
+        }
+    }
+}

@@ -1,0 +1,572 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace HexDesk
+{
+    internal sealed class Strip
+    {
+        internal Rectangle Area;
+        internal string[] Lines;
+        internal float Scale;
+        internal bool Featured;
+        internal int WarningLine = -1;
+        internal int LinkLine = -1;
+        internal string Notice = "";
+        internal Rectangle Corners, Badge;
+        internal string Name, Source, Hint;
+        internal Stat Row;
+        internal bool Docked;
+        internal ShopHud Shop;
+    }
+
+    // Layout and painting use native client pixels.
+    internal static partial class OverlayLayout
+    {
+        private const int SmallSample = 1000;
+
+        private static string Percent(double value)
+        {
+            if (!(value >= 0 && value <= 1)) return "—";
+            if (value > 0 && value < .001) return "<0.1%";
+            return value.ToString("P1", CultureInfo.InvariantCulture).Replace(" ", "");
+        }
+
+        // Pair and equipment statistics are not conditional on the selected
+        // round. Only show the observed association, separate from card rates.
+        internal static string Link(Stat stat, List<Combo> pairs, int[] held)
+        {
+            foreach (var pair in pairs)
+            {
+                if (pair.Count <= 0 || (pair.First != stat.Id && pair.Second != stat.Id)) continue;
+                int partner = pair.First == stat.Id ? pair.Second : pair.First;
+                if (!held.Contains(partner)) continue;
+                var name = Book.Augments.FirstOrDefault(a => a.Id == partner);
+                if (name != null) return "双卡  " + name.Name + (pair.Count < SmallSample ? " · 小样本" : "");
+            }
+            // Book formats observations as “配装 名称 胜率%（样本场）”.
+            foreach (var part in (stat.Hint ?? "").Split(new[] { " · " }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!part.StartsWith("配装 ", StringComparison.Ordinal)) continue;
+                int cut = part.LastIndexOf(' ');
+                if (cut <= 3 || !part.EndsWith("场）", StringComparison.Ordinal)) continue;
+                int start = part.LastIndexOf('（');
+                int count;
+                if (start <= cut || !int.TryParse(part.Substring(start + 1, part.Length - start - 3),
+                    NumberStyles.None, CultureInfo.InvariantCulture, out count) || count < 1) continue;
+                return "配装  " + part.Substring(3, cut - 3) + (count < SmallSample ? " · 小样本" : "");
+            }
+            return "";
+        }
+
+        private static string Sample(double rate, int count)
+        {
+            if (count < 1 || !(rate >= 0 && rate <= 1)) return "暂无样本";
+            return rate.ToString("P1", CultureInfo.InvariantCulture).Replace(" ", "") +
+                "  ·  " + count.ToString("N0", CultureInfo.InvariantCulture) + " 局";
+        }
+
+        // Historical comparisons within one selected round (0 = all).
+        // Neither the value nor the outcome of a reroll is estimated.
+        internal static Dictionary<int, string> References(SeenCard[] cards, Dictionary<int, Stat> stats, bool approximate)
+        {
+            var labels = new Dictionary<int, string>();
+            if (approximate || (cards.Length != 3 && cards.Length != 4) ||
+                cards.Select(c => c.Id).Distinct().Count() != cards.Length) return labels;
+            var rows = new List<Stat>();
+            foreach (var card in cards)
+            {
+                Stat s;
+                if (!stats.TryGetValue(card.Id, out s) || s.Count < SmallSample ||
+                    !(s.Win >= 0 && s.Win <= 1)) return labels;
+                rows.Add(s);
+            }
+            decimal best = rows.Max(s => (decimal)s.Win);
+            foreach (var s in rows)
+                if ((s.Tier == "C" || s.Tier == "D") && best - (decimal)s.Win >= .05m)
+                    labels[s.Id] = "重随参考";
+            var leaders = rows.Where(s => (decimal)s.Win == best).ToArray();
+            if (labels.Count != 0 && leaders.Length == 1) labels[leaders[0].Id] = "本组高胜率";
+            return labels;
+        }
+
+        internal static List<Strip> Plan(Size size, uint dpi, Scene scene, int heroId, int round, int[] owned)
+        {
+            return Plan(size,dpi,scene,heroId,round,owned,null);
+        }
+
+        internal static List<Strip> Plan(Size size, uint dpi, Scene scene, int heroId, int round, int[] owned, ShopFeed feed)
+        {
+            var result = new List<Strip>();
+            int w = size.Width, h = size.Height;
+            if (w < 480 || h < 270 || w > 32768 || h > 32768 || scene == null ||
+                scene.Cards == null || scene.Heroes == null || scene.Owned == null || round < 0 || round > 4)
+                return result;
+            if ((scene.Cards.Count > 0 ? 1 : 0) + (scene.Shop ? 1 : 0) + (scene.Heroes.Count > 0 ? 1 : 0) != 1)
+                return result;
+            float scale = Math.Min(3f, Math.Max(.88f, Math.Max(dpi / 96f, h / 1200f)));
+            scale = Math.Min(scale, Math.Min(w / 640f, h / 360f));
+            var hero = Book.Heroes.FirstOrDefault(b => b.Id == heroId);
+            var held = (owned ?? scene.Owned.ToArray()).Distinct().ToArray();
+            if (feed != null && !feed.Bind(heroId,held)) feed=null;
+            if (scene.Cards.Count > 0)
+            {
+                bool partial = scene.Partial != null;
+                if (partial && !scene.Partial.Valid(scene, w, h)) return result;
+                if (hero == null || (!partial && scene.Cards.Count != 3 && scene.Cards.Count != 4) ||
+                    scene.Cards.Any(c => c == null || !(c.X >= 0 && c.X <= 1 && c.Y >= 0 && c.Y <= 1) ||
+                        held.Contains(c.Id) || !Book.Augments.Any(a => a.Id == c.Id)) ||
+                    scene.Cards.Select(c => c.Id).Distinct().Count() != scene.Cards.Count) return result;
+                var cards = scene.Cards.OrderBy(c => c.X).ToArray();
+                var stats = Book.Stats(heroId, round, held).Where(s => s.Count > 0).ToDictionary(s => s.Id);
+                var pairs = held.Length == 0 ? new List<Combo>() : Book.Pairs(heroId);
+                float spacing = partial ? w * scene.Partial.Pitch : w;
+                for (int i = 1; i < cards.Length; i++)
+                    spacing = Math.Min(spacing, (cards[i].X - cards[i-1].X) * w);
+                // Use true OCR title centres, retaining support for older
+                // anchor-only callers (top of title minus 5.5% of height).
+                var centers = cards.Select(c => c.TitleCenter > 0 ? c.TitleCenter * h :
+                    (c.Y + .055f) * h + .028f * spacing).OrderBy(n => n).ToArray();
+                float cy = (centers[(centers.Length-1)/2] + centers[centers.Length/2]) * .5f;
+                float pitch = partial ? spacing : (cards.Last().X - cards.First().X)*w/(cards.Length-1);
+                float margin = w * Math.Min(cards[0].X, 1-cards.Last().X);
+                bool regular = spacing >= pitch * .91f && pitch > .255f*h && pitch < .70f*h &&
+                    centers.Last() - centers.First() <= .055f * pitch && cy > .25f*h && cy < .68f*h &&
+                    margin > .396f * pitch && cy + .70f*pitch < h-2;
+                bool dock = regular && pitch >= 174 && !scene.PracticeSurface;
+                // Below the description but above the reroll control. Keep
+                // a single baseline, even if OCR text boxes differ by a pixel.
+                int bottom = dock ? (int)Math.Round(cy + .671f*pitch) :
+                    (int)Math.Floor((cards.Min(c => c.Y)+.038f)*h);
+                float ratio = Math.Min(1, Math.Max(0, (dpi-96f)/96));
+                float targetWidth = Math.Min(spacing*.846f, pitch*(.755f+.03f*ratio));
+                float available = Math.Min(2*margin-6, Math.Min(spacing-12, (bottom-4)*3.35f));
+                int width = (int)Math.Floor(Math.Min(available, Math.Max(140,targetWidth)));
+                if (width < 135) return result;
+                int height = (int)Math.Round(width*.292);
+                if (dock && bottom-height < cy+.427*pitch) return result;
+                bool corners = regular && margin > .455f*pitch && cy-.695f*pitch >= 2 && cy+.76f*pitch < h-2;
+                bool approximate = (scene.Status ?? "").Contains("近似");
+                var notices = References(cards, stats, approximate);
+                if (partial)
+                    foreach (var card in cards) notices[card.Id] = "仅识别两张";
+                bool showLink = regular && pitch >= 230 && cy-.625f*pitch >= 2;
+                var links = new Dictionary<int, string>();
+                if (showLink)
+                    foreach (var card in cards)
+                    {
+                        Stat row;
+                        stats.TryGetValue(card.Id, out row);
+                        string hint = feed==null || approximate ? "" : feed.Partner(card.Id,held);
+                        if (hint.Length==0 && row!=null) hint=Link(row,pairs,held);
+                        if (hint.Length != 0) links.Add(card.Id, hint);
+                    }
+                bool demo = (scene.Status ?? "").StartsWith("演示", StringComparison.Ordinal);
+                string source = (demo ? "演示 · " : approximate ? "请核对 · " : "") +
+                    hero.Name + (round == 0 ? " · 全轮次" : " · 第" + round + "轮");
+                foreach (var c in cards)
+                {
+                    Stat stat;
+                    stats.TryGetValue(c.Id, out stat);
+                    string name = Book.Augments.First(a => a.Id == c.Id).Name;
+                    string first = stat == null || string.IsNullOrEmpty(stat.Tier) ? name : stat.Tier + "   " + name;
+                    var content = new List<string> { first };
+                    int warning = -1, link = -1;
+                    if (stat == null) content.Add("暂无样本");
+                    else
+                    {
+                        content.Add("胜率 " + Percent(stat.Win) + "     选取率 " + Percent(stat.Pick));
+                        if (stat.Count < SmallSample) warning = content.Count;
+                        content.Add(stat.Count.ToString("N0", CultureInfo.InvariantCulture) + " 局" +
+                            (warning >= 0 ? "  ·  小样本" : ""));
+                    }
+                    string hint;
+                    if (links.TryGetValue(c.Id, out hint))
+                    {
+                        link = content.Count;
+                        content.Add(hint);
+                    }
+                    else if (links.Count > 0) content.Add("联动  —");
+                    content.Add(source);
+                    string notice;
+                    if (!notices.TryGetValue(c.Id, out notice)) notice = "";
+                    int x = Math.Max(2, Math.Min(w - width - 2, (int)Math.Round(c.X * w - width * .5)));
+                    int y = bottom-height;
+                    if (y < 2 || y + height > h - 2) return new List<Strip>();
+                    var bounds = new Rectangle(x, y, width, height);
+                    if (result.Any(s => bounds.IntersectsWith(s.Area))) return new List<Strip>();
+                    int cx = (int)Math.Round(c.X*w);
+                    Rectangle frame = Rectangle.Empty, badge = Rectangle.Empty;
+                    if (corners && dock && !demo)
+                    {
+                        int side = (int)Math.Round(.438f * pitch);
+                        int cut = (int)Math.Round(.665f * pitch);
+                        frame = new Rectangle(cx-side, (int)cy-cut, side*2, cut+(int)(.744f*pitch));
+                    }
+                    string hintText = link < 0 ? "" : content[link];
+                    if (hintText.Length > 0)
+                    {
+                        badge = new Rectangle(cx-(int)(pitch*.372f), (int)(cy-pitch*.602f),
+                            (int)(pitch*.313f), (int)(pitch*.144f));
+                        if (badge.Bottom >= y-3 && !dock) badge = Rectangle.Empty;
+                    }
+                    result.Add(new Strip { Area = bounds, Scale = width/264f, Corners = frame, Badge = badge,
+                        Name = name, Source = source, Hint = hintText, Row = stat, Docked = dock,
+                        Featured = notice == "本组高胜率", WarningLine = warning, LinkLine = link,
+                        Lines = content.ToArray(), Notice = notice });
+                }
+                return result;
+            }
+
+            var lines = new List<string>();
+            if (scene.Shop)
+            {
+                if (hero == null) return result;
+                if (feed!=null)
+                {
+                    var hud=ShopHud.Create(size,dpi,hero,held,feed);
+                    if (hud!=null) { result.Add(hud); return result; }
+                }
+                var routes = ShopRoutes(Book.Builds(heroId, held));
+                lines.Add(hero.Name + (held.Length==0?"  /  未记卡 · 仅基础路线":"  /  装备统计 · 胜率与样本"));
+                foreach (var route in routes)
+                {
+                    lines.Add((route.AugmentId != 0 ? "单卡配单件   " : "核心路线   ") + route.Items);
+                    lines.Add(route.Name + "  ·  " + Sample(route.Win, route.Count) +
+                        (route.Count < SmallSample ? "  ·  小样本" : ""));
+                }
+            }
+            else
+            {
+                lines.Add("可见英雄  /  快照胜率与样本");
+                foreach (var b in Book.Heroes.Where(b => scene.Heroes.Contains(b.Id) && b.Count > 0)
+                    .OrderByDescending(b => b.Win).ThenByDescending(b => b.Count).Take(5))
+                    lines.Add(b.Name + "    " + Sample(b.Win, b.Count));
+            }
+            if (lines.Count < 2) return result;
+            int inset = (int)Math.Round(16 * scale);
+            int panelWidth = (int)Math.Min(w * .52, (scene.Shop ? 410 : 306) * scale);
+            int panelHeight = (int)Math.Ceiling((lines.Count * 24 + 14) * scale);
+            result.Add(new Strip { Area = new Rectangle(w - inset - panelWidth, inset, panelWidth, panelHeight),
+                Scale = scale, Lines = lines.ToArray() });
+            return result;
+        }
+
+        internal static List<Route> ShopRoutes(IEnumerable<Route> raw)
+        {
+            var rows = raw.Where(r => r.Count > 0 && !string.IsNullOrWhiteSpace(r.Items)).ToList();
+            var result = rows.Where(r => r.AugmentId != 0).Take(1).ToList();
+            result.AddRange(rows.Where(r => r.AugmentId == 0).Take(2-result.Count));
+            if (result.Count < 2) result.AddRange(rows.Except(result).Take(2-result.Count));
+            return result;
+        }
+
+        private static readonly Color Jade = Color.FromArgb(86,239,210);
+        private static readonly Color Amber = Color.FromArgb(255,208,126);
+        private static readonly Color Silver = Color.FromArgb(156,183,206);
+        private static readonly Color Paper = Color.FromArgb(239,246,255);
+        private static Color Hue(Color c, int alpha) { return Color.FromArgb(alpha,c); }
+
+        private static GraphicsPath Cut(float width, float height, float a, float b)
+        {
+            var path = new GraphicsPath();
+            path.AddPolygon(new[] { new PointF(a,0), new PointF(width-a,0), new PointF(width,a),
+                new PointF(width,height-b), new PointF(width-b,height), new PointF(b,height),
+                new PointF(0,height-b), new PointF(0,a) });
+            return path;
+        }
+
+        private static void Caption(Graphics g, string value, float x, float y, float w, float h,
+            float px, Color color, bool bold = false, StringAlignment align = StringAlignment.Near)
+        {
+            using (var f = new Font("Microsoft YaHei UI",px,bold ? FontStyle.Bold : FontStyle.Regular,GraphicsUnit.Pixel))
+            using (var pen = new SolidBrush(color))
+            using (var fmt = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter, Alignment = align })
+                g.DrawString(value, f, pen, new RectangleF(x,y,w,h), fmt);
+        }
+
+        private static void Edge(Graphics g, Color c, float width, params PointF[] points)
+        {
+            using (var p = new Pen(c,width)) g.DrawLines(p,points);
+        }
+
+        private static void Corners(Graphics g, Rectangle r, Color ink, bool major)
+        {
+            if (r.IsEmpty) return;
+            float u = r.Width/320f;
+            // Sparse chevrons, no painted side or fill over the card interior.
+            foreach (int i in new[] { -1, 1 })
+            foreach (int j in new[] { -1, 1 })
+            {
+                var s = g.Save();
+                g.TranslateTransform(i==1 ? r.Left : r.Right, j==1 ? r.Top : r.Bottom);
+                g.ScaleTransform(u*i,u*j);
+                var path = new[] { new PointF(0,major ? 48:29), new PointF(0,17), new PointF(17,0),
+                    new PointF(major ? 57:36,0) };
+                Edge(g,Color.FromArgb(10,21,34),major?4:3,path);
+                Edge(g,ink,major?2.45f:1.55f,path);
+                if (major) Edge(g,Paper,1.3f,new PointF(4,17),new PointF(17,4));
+                g.Restore(s);
+            }
+        }
+
+        private static void Association(Graphics g, Strip s, Color ink)
+        {
+            var r = s.Badge;
+            if (r.IsEmpty) return;
+            var state = g.Save();
+            g.TranslateTransform(r.X,r.Y);
+            g.ScaleTransform(r.Width/112f,r.Height/52f);
+            bool small = s.Hint.EndsWith(" · 小样本",StringComparison.Ordinal);
+            bool rare = s.Hint.EndsWith(" · 极少",StringComparison.Ordinal);
+            bool style = s.Hint.EndsWith(" · 流派",StringComparison.Ordinal);
+            string item = s.Hint.Substring(2).Replace(" · 小样本","").Replace(" · 极少","").Replace(" · 流派","").Trim();
+            if (s.Hint.StartsWith("可配",StringComparison.Ordinal)) ink=Jade;
+            using (var cut = Cut(111,51,6,9))
+            using (var brush = new LinearGradientBrush(new Point(0,0),new Point(95,55),
+                Color.FromArgb(22,43,59),Color.FromArgb(6,16,28)))
+            using (var edge = new Pen(ink,1.3f))
+            {
+                g.FillPath(brush,cut);
+                g.DrawPath(edge,cut);
+            }
+            Caption(g,s.Hint.Substring(0,2)+(small?" · 小样本":rare?" · 极少":style?" · 流派":""),6,1,100,23,14,small || rare ? Amber : ink,true);
+            Caption(g,item,6,21,100,26,item.Length>6 ? 12 : 15,Paper,true);
+            g.Restore(state);
+        }
+
+        private static PointF[] Hexagon(float x, float y, float radius)
+        {
+            var p = new PointF[6];
+            for (int i=0; i<6; i++)
+            {
+                double a = Math.PI*(i/3.0-.5);
+                p[i] = new PointF(x+radius*(float)Math.Cos(a),y+radius*(float)Math.Sin(a));
+            }
+            return p;
+        }
+
+        private static void Hud(Graphics g, Strip s)
+        {
+            var state = g.Save();
+            bool notice = s.Notice.Length != 0;
+            Color ink = s.Featured ? Jade : notice ? Amber : Silver;
+            Color deep = s.Featured ? Color.FromArgb(9,65,66) :
+                notice ? Color.FromArgb(68,47,24) : Color.FromArgb(25,41,57);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Corners(g,s.Corners,ink,notice);
+            Association(g,s,ink);
+            g.TranslateTransform(s.Area.X,s.Area.Y);
+            g.ScaleTransform((s.Area.Width-1)/264f,(s.Area.Height-1)/77f);
+            using (var cut = Cut(264,77,8,13))
+            using (var fill = new LinearGradientBrush(new Point(0,0),new Point(175,99),deep,Color.FromArgb(6,14,25)))
+            using (var edge = new Pen(notice ? ink : Color.FromArgb(79,106,131),notice ? 1.65f : 1f))
+            {
+                g.FillPath(fill,cut);
+                g.SetClip(cut,CombineMode.Intersect);
+                using (var shade = new SolidBrush(Color.FromArgb(172,5,14,24))) g.FillRectangle(shade,0,0,264,23);
+                if (notice)
+                {
+                    using (var b = new SolidBrush(ink))
+                        g.FillPolygon(b,new[] { new Point(0,0),new Point(99,0),new Point(88,23),new Point(0,23) });
+                    Edge(g,Hue(ink,190),1.3f,new PointF(104,0),new PointF(93,23));
+                }
+                for (int n=0;n<6;n++) Edge(g,Hue(ink,14),1,new PointF(190+11*n,77),new PointF(244+11*n,23));
+                Edge(g,Hue(ink,108),1,new PointF(0,23),new PointF(264,23));
+                Edge(g,Hue(ink,88),1,new PointF(150,31),new PointF(150,68));
+                g.DrawPath(edge,cut);
+            }
+            Caption(g,notice ? s.Notice : s.Name,7,0,notice ? 82:132,23,13.3f,
+                notice ? Color.FromArgb(7,24,32) : Paper,true,notice ? StringAlignment.Center:StringAlignment.Near);
+            Caption(g,s.Source,notice ? 104:137,0,notice ? 151:118,23,12.5f,notice ? Paper:Silver,
+                false,StringAlignment.Far);
+            using (var gem = new LinearGradientBrush(new Point(11,28),new Point(40,70),deep,Color.FromArgb(8,15,28)))
+            using (var rim = new Pen(ink,1.65f))
+            using (var inner = new Pen(Hue(ink,98),.85f))
+            {
+                g.FillPolygon(gem,Hexagon(28,49,21));
+                g.DrawPolygon(rim,Hexagon(28,49,21));
+                g.DrawPolygon(inner,Hexagon(28,49,17));
+            }
+            var row = s.Row;
+            Caption(g,row==null ? "–" : row.Tier,8,28,40,41,21,ink,true,StringAlignment.Center);
+            if (row==null) Caption(g,"暂无样本",54,24,94,49,16,Silver,true);
+            else
+            {
+                Caption(g,"胜率",53,23,80,19,12,notice ? ink:Silver);
+                string win = Percent(row.Win);
+                Caption(g,win,51,37,99,36,win.Length>5 ? 23:28,Paper,true);
+                Caption(g,"选取率",155,28,49,21,12.5f,Silver);
+                Caption(g,Percent(row.Pick),200,27,56,22,13.5f,Paper,true,StringAlignment.Far);
+                string count = row.Count.ToString("N0",CultureInfo.InvariantCulture)+" 局";
+                Caption(g,(s.WarningLine>=0 ? "小样本 · " : "")+count,151,49,104,22,12.3f,
+                    s.WarningLine>=0 ? Amber:Silver,false,StringAlignment.Far);
+            }
+            Edge(g,ink,1.8f,new PointF(16,75),new PointF(44,75));
+            Edge(g,ink,1.8f,new PointF(220,75),new PointF(248,75));
+            g.Restore(state);
+        }
+
+        internal static void Paint(Graphics g, IEnumerable<Strip> strips)
+        {
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            using (var fill = new SolidBrush(Color.FromArgb(19, 32, 50)))
+            using (var accent = new SolidBrush(Color.FromArgb(89, 227, 197)))
+            using (var gold = new SolidBrush(Color.FromArgb(255, 219, 148)))
+            using (var text = new SolidBrush(Color.FromArgb(233, 241, 252)))
+            using (var dim = new SolidBrush(Color.FromArgb(183, 199, 222)))
+            using (var format = new StringFormat(StringFormatFlags.NoWrap) {
+                Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center })
+            foreach (var strip in strips)
+            {
+                if (strip.Shop != null) { DrawShop(g,strip); continue; }
+                if (strip.Name != null) { Hud(g,strip); continue; }
+                Rectangle rect = strip.Area;
+                float scale = strip.Scale;
+                var highlight = strip.Featured ? gold : accent;
+                g.FillRectangle(fill, rect);
+                g.FillRectangle(highlight, rect.X, rect.Y, Math.Max(2, (int)(3 * scale)), rect.Height);
+                using (var title = new Font("Microsoft YaHei UI", 15 * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var body = new Font("Microsoft YaHei UI", 13 * scale, GraphicsUnit.Pixel))
+                {
+                    if (strip.Notice.Length != 0)
+                    {
+                        int band = (int)Math.Round(24 * scale);
+                        var header = new Rectangle(rect.X, rect.Y, rect.Width, band);
+                        g.FillRectangle(strip.Notice == "本组高胜率" ? accent : gold, header);
+                        g.DrawString(strip.Notice, title, fill,
+                            new RectangleF(header.X + 11 * scale, header.Y, header.Width - 16 * scale, band), format);
+                        rect.Y += band;
+                        rect.Height -= band;
+                    }
+                    float step = (rect.Height - 10 * scale) / strip.Lines.Length;
+                    for (int n = 0; n < strip.Lines.Length; n++)
+                    {
+                        var r = new RectangleF(rect.X + 12 * scale, rect.Y + 5 * scale + n * step,
+                            rect.Width - 19 * scale, step);
+                        g.DrawString(strip.Lines[n], n == 0 ? title : body,
+                            n == 0 ? highlight : n == strip.WarningLine ? gold :
+                            n == strip.LinkLine ? accent : n == 1 ? text : dim, r, format);
+                    }
+                }
+            }
+        }
+    }
+
+    public sealed class OverlayWindow : Form
+    {
+        // Layered + transparent is needed for click-through across processes.
+        // HTTRANSPARENT alone would only pass hits within the same UI thread.
+        // Request WS_EX_TOPMOST directly. Form.TopMost can acquire thread-local
+        // keyboard focus during handle creation, before ShowWithoutActivation.
+        internal const int WindowStyles = 0x80000 | 0x20 | 0x08000000 | 0x80 | 0x8;
+        private const int NoActivate = 0x0010, NoOwnerZOrder = 0x0200;
+        private static readonly IntPtr TopmostHandle = new IntPtr(-1);
+        private List<Strip> strips = new List<Strip>();
+        private ShopFeed feed;
+
+        // Borrow the planner's icon store on the UI thread. Set before Present
+        // when changing hero, selected cards, purchased items or focus.
+        internal void SetPlan(ArsenalData data,GearPlan plan,ComboRow[] combos)
+        {
+            feed=plan==null && (combos==null || combos.Length==0) ? null : new ShopFeed(data,plan,combos);
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, int flags);
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        public OverlayWindow()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            ShowIcon = false;
+            BackColor = TransparencyKey = Color.FromArgb(1, 2, 3);
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.Selectable, false);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var p = base.CreateParams;
+                p.ExStyle |= WindowStyles;
+                return p;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0084) { m.Result = new IntPtr(-1); return; } // WM_NCHITTEST
+            if (m.Msg == 0x0021) { m.Result = new IntPtr(3); return; }  // MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            OverlayLayout.Paint(e.Graphics, strips);
+        }
+
+        public void Present(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned)
+        {
+            if (IsDisposed || Disposing) return;
+            if (scene == null || screenBounds.Width < 480 || screenBounds.Height < 270 ||
+                screenBounds.Width > 32768 || screenBounds.Height > 32768 ||
+                (long)screenBounds.X + screenBounds.Width > int.MaxValue ||
+                (long)screenBounds.Y + screenBounds.Height > int.MaxValue)
+            {
+                Clear();
+                return;
+            }
+            try
+            {
+                if (Bounds != screenBounds) HideCurrent();
+                // Position before reading window DPI so a monitor move does not
+                // reuse the old scale. Never change the process DPI setting here.
+                if (!SetWindowPos(Handle, TopmostHandle, screenBounds.X, screenBounds.Y,
+                    screenBounds.Width, screenBounds.Height, NoActivate | NoOwnerZOrder))
+                {
+                    Clear();
+                    return;
+                }
+                uint dpi = GetDpiForWindow(Handle);
+                strips = OverlayLayout.Plan(screenBounds.Size, dpi, scene, heroId, round, owned,feed);
+                if (dpi == 0 || strips.Count == 0 || Bounds != screenBounds) { Clear(); return; }
+                if (!Visible) Show();
+                Invalidate();
+            }
+            catch (Win32Exception) { Clear(); }
+            catch (EntryPointNotFoundException) { Clear(); }
+            catch (InvalidOperationException) { Clear(); }
+            catch (ArgumentException) { Clear(); }
+        }
+
+        public void Clear()
+        {
+            feed=null;
+            HideCurrent();
+        }
+
+        private void HideCurrent()
+        {
+            if (IsDisposed || Disposing) return;
+            if (Visible) Hide();
+            strips.Clear();
+        }
+    }
+}

@@ -1,0 +1,656 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+
+namespace HexDesk
+{
+    public sealed class SeenCard
+    {
+        public int Id;
+        public float X, Y;
+        public string Label = "";
+        internal float TitleCenter;
+    }
+
+    public sealed class Scene
+    {
+        public List<SeenCard> Cards = new List<SeenCard>();
+        public List<int> Heroes = new List<int>();
+        public List<int> Owned = new List<int>();
+        public bool Shop;
+        public string Status = "";
+        internal PartialLayout Partial;
+        internal bool PracticeSurface;
+    }
+
+    // The full scene stays with the caller. Only the original column pitch
+    // and a copy of the two current observations travel to the renderer.
+    internal sealed class PartialLayout
+    {
+        private readonly int width, height;
+        private readonly SeenCard[] observed;
+        internal readonly float Pitch;
+        internal PartialLayout(ScanFrame frame, float pitch, List<SeenCard> cards)
+        {
+            width = frame.Width;
+            height = frame.Height;
+            Pitch = pitch;
+            observed = cards.Select(c => new SeenCard { Id = c.Id, X = c.X, Y = c.Y, Label = c.Label }).ToArray();
+        }
+
+        internal bool Valid(Scene scene, int w, int h)
+        {
+            return w == width && h == height && scene.Cards.Count == 2 && scene.Owned.Count == 0 &&
+                scene.Cards.Select((c, i) => c != null && c.Id == observed[i].Id && c.X == observed[i].X &&
+                    c.Y == observed[i].Y && c.Label == observed[i].Label).All(ok => ok);
+        }
+    }
+
+    public static class VisionService
+    {
+        // Keep exclamation marks: the snapshot contains two different 罪恶快感 entries.
+        private static string Key(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            var sb = new StringBuilder(value.Length);
+            const string variants = "槍裝龍俠師鎖場擇聖備體選門陣營對戰張敵術劍衛靈擊護";
+            const string normalized = "枪装龙侠师锁场择圣备体选门阵营对战张敌术剑卫灵击护";
+            foreach (char c in value.Normalize(NormalizationForm.FormKC))
+            {
+                if (!char.IsLetterOrDigit(c) && c != '!') continue;
+                int index = variants.IndexOf(c);
+                sb.Append(index < 0 ? char.ToUpperInvariant(c) : normalized[index]);
+            }
+            return sb.ToString();
+        }
+
+        private sealed class Lexicon
+        {
+            internal readonly Dictionary<string, int> Heroes = new Dictionary<string, int>();
+            internal readonly Dictionary<string, int> Titles = new Dictionary<string, int>();
+            internal readonly Dictionary<string, int> Cards = new Dictionary<string, int>();
+            internal readonly Dictionary<int, string> Names = new Dictionary<int, string>();
+
+            private static void Add(Dictionary<string, int> map, string value, int id)
+            {
+                string key = Key(value);
+                if (key.Length == 0) return;
+                int prior;
+                map[key] = map.TryGetValue(key, out prior) && prior != id ? -1 : id;
+            }
+
+            internal Lexicon()
+            {
+                foreach (var aug in Book.Augments)
+                {
+                    Names[aug.Id] = aug.Name;
+                    Add(Cards, aug.Name, aug.Id);
+                }
+                foreach (var hero in Book.Heroes)
+                {
+                    Add(Heroes, hero.Name, hero.Id);
+                    Add(Heroes, hero.Title, hero.Id);
+                    Add(Titles, hero.Title, hero.Id);
+                    Add(Heroes, hero.Title + hero.Name, hero.Id);
+                    Add(Heroes, hero.Name + hero.Title, hero.Id);
+                    foreach (var alias in (hero.Alias ?? "").Split(' ', ',', '，', '|', '/', ';', '、'))
+                        if (alias.Length >= 2) Add(Heroes, alias, hero.Id);
+                }
+            }
+
+            // Only a single substitution in a long title, never repair punctuation
+            // that distinguishes entries. Geometry and other exact cards must agree.
+            internal int Match(string key, out bool repaired)
+            {
+                int id;
+                repaired = false;
+                if (Cards.TryGetValue(key, out id)) return id;
+                if (key.Length < 4 || key.Length > 20 || key.Contains("!")) return -1;
+                id = -1;
+                foreach (var p in Cards)
+                {
+                    if (p.Key.Length != key.Length || p.Key.Contains("!") || p.Value <= 0) continue;
+                    int errors = 0;
+                    for (int i = 0; i < key.Length && errors < 2; i++)
+                        if (p.Key[i] != key[i]) errors++;
+                    if (errors != 1) continue;
+                    if (id > 0 && p.Value != id) return -1;
+                    id = p.Value;
+                }
+                repaired = id > 0;
+                return id;
+            }
+        }
+
+        private sealed class Box
+        {
+            internal string Text, Token;
+            internal int Left, Top, Right, Bottom;
+            internal int Height { get { return Bottom - Top; } }
+            internal float X { get { return (Left + Right) * .5f; } }
+            internal float Y { get { return (Top + Bottom) * .5f; } }
+        }
+
+        private static readonly string[] OwnedHeaders =
+        {
+            "已选择的强化符文", "已选强化符文", "已有强化符文", "已获得强化符文", "我的强化符文",
+            "已选海克斯", "已有海克斯", "我的海克斯", "已选择", "已选", "已拥有", "已获得", "已有"
+        };
+
+        private static bool IsOwned(string token)
+        {
+            return OwnedHeaders.Any(h => token.StartsWith(h, StringComparison.Ordinal));
+        }
+
+        private static bool IsAligned(Box a, Box b)
+        {
+            return Math.Abs(a.Y - b.Y) <= Math.Max(2, Math.Min(a.Height, b.Height) * .48)
+                && Math.Max(a.Height, b.Height) <= Math.Min(a.Height, b.Height) * 2;
+        }
+
+        // Join adjacent fragments on a baseline only if the resulting full
+        // string exists in the dictionary. Never search inside a paragraph.
+        private static List<Box> Join(List<Box> boxes, Lexicon lex)
+        {
+            var result = new List<Box>();
+            var used = new HashSet<Box>();
+            var sorted = boxes.OrderBy(b => b.Left).ToList();
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                Box first = sorted[i];
+                if (used.Contains(first)) continue;
+                Box best = first;
+                if (first.Token.Length <= 12 && !IsOwned(first.Token))
+                {
+                    var path = new List<Box> { first };
+                    string key = first.Token;
+                    int take = 1;
+                    for (int j = i + 1; j < sorted.Count && key.Length <= 12 && path.Count < 12; j++)
+                    {
+                        var b = sorted[j];
+                        int gap = b.Left - path.Last().Right;
+                        if (gap > first.Height * .85) break;
+                        if (gap < -first.Height * .2 || used.Contains(b) || !IsAligned(first, b)) continue;
+                        key += b.Token;
+                        path.Add(b);
+                        if (!lex.Cards.ContainsKey(key) && !lex.Heroes.ContainsKey(key)) continue;
+                        best = new Box { Token = key, Text = key, Left = first.Left, Right = b.Right,
+                            Top = path.Min(p => p.Top), Bottom = path.Max(p => p.Bottom) };
+                        take = path.Count;
+                    }
+                    foreach (var part in path.Take(take)) used.Add(part);
+                }
+                result.Add(best);
+            }
+            return result.OrderBy(b => b.Top).ThenBy(b => b.Left).ToList();
+        }
+
+        private static List<Box> Boxes(ScanFrame f, Lexicon lex)
+        {
+            var boxes = new List<Box>();
+            foreach (var l in f.Lines)
+            {
+                if (l == null || string.IsNullOrWhiteSpace(l.Text) || l.Text.Length > 256 ||
+                    l.Width < 2 || l.Height < 3 || l.X < 0 || l.Y < 0 ||
+                    l.Width > f.Width - l.X || l.Height > f.Height - l.Y) continue;
+                string token = Key(l.Text);
+                if (token.Length == 0) continue;
+                var box = new Box { Text = l.Text, Token = token, Left = l.X, Right = l.X + l.Width,
+                    Top = l.Y, Bottom = l.Y + l.Height };
+                if (!boxes.Any(b => b.Token == token && Math.Abs(b.X - box.X) < box.Height * .4 && IsAligned(b, box)))
+                    boxes.Add(box);
+            }
+            return Join(boxes, lex);
+        }
+
+        private static void ReadOwned(List<Box> boxes, Lexicon lex, Scene scene)
+        {
+            var marked = new HashSet<Box>();
+            foreach (var header in boxes.Where(b => IsOwned(b.Token)))
+            {
+                marked.Add(header);
+                var prefix = OwnedHeaders.First(h => header.Token.StartsWith(h, StringComparison.Ordinal));
+                int id;
+                string suffix = header.Token.Substring(prefix.Length);
+                if (suffix.Length > 0)
+                {
+                    if (lex.Cards.TryGetValue(suffix, out id) && id > 0) scene.Owned.Add(id);
+                    else
+                    {
+                        foreach (var item in header.Text.Split('：', ':', '、', ',', '，', '/', '|', ';', '；'))
+                            if (lex.Cards.TryGetValue(Key(item), out id) && id > 0) scene.Owned.Add(id);
+                    }
+                    continue;
+                }
+                // Follow a short, contiguous row to the right, or a list below.
+                Box last = header;
+                foreach (var b in boxes.Where(b => b.Left >= header.Right && IsAligned(header, b)).OrderBy(b => b.Left))
+                {
+                    if (b.Left - last.Right > header.Height * 4 || !lex.Cards.TryGetValue(b.Token, out id) || id <= 0) break;
+                    marked.Add(b);
+                    scene.Owned.Add(id);
+                    last = b;
+                }
+                if (last != header) continue;
+                foreach (var b in boxes.Where(b => b.Top >= header.Bottom &&
+                    Math.Abs(header.Left - b.Left) <= header.Height))
+                {
+                    if (b.Top - last.Bottom > header.Height * 1.6 || !lex.Cards.TryGetValue(b.Token, out id) || id <= 0) break;
+                    marked.Add(b);
+                    scene.Owned.Add(id);
+                    last = b;
+                }
+            }
+            boxes.RemoveAll(marked.Contains);
+            scene.Owned = scene.Owned.Distinct().ToList();
+            if (scene.Owned.Count > 4) scene.Owned.Clear();
+        }
+
+        private sealed class Hit
+        {
+            internal Box Box;
+            internal int Id;
+            internal bool Repaired;
+        }
+
+        private static void ReadCards(ScanFrame f, List<Box> boxes, Lexicon lex, Scene scene)
+        {
+            var hits = new List<Hit>();
+            foreach (var b in boxes)
+            {
+                if (b.Y < .12 * f.Height || b.Y > .81 * f.Height || b.X < .055 * f.Width ||
+                    b.X > .945 * f.Width || b.Height > .1 * f.Height || b.Right - b.Left > .33 * f.Width) continue;
+                bool repaired;
+                int id = lex.Match(b.Token, out repaired);
+                if (id > 0) hits.Add(new Hit { Box = b, Id = id, Repaired = repaired });
+            }
+
+            // Evaluate entire rows. Do not select a convenient subset of a
+            // five-column list or choose between two plausible rows.
+            var rows = new List<List<Hit>>();
+            foreach (var seed in hits)
+            {
+                float dy = Math.Min(.045f * f.Height, Math.Max(.018f * f.Height, seed.Box.Height * 1.35f));
+                var row = hits.Where(h => Math.Abs(h.Box.Y - seed.Box.Y) <= dy).OrderBy(h => h.Box.X).ToList();
+                if (row.Count < 3 || row.Count > 4 || row.Count(h => h.Repaired) > 1 ||
+                    row.Select(h => h.Id).Distinct().Count() != row.Count ||
+                    row.Max(h => h.Box.Height) > row.Min(h => h.Box.Height) * 2 ||
+                    row.Any(h => scene.Owned.Contains(h.Id))) continue;
+                float left = row.First().Box.X, right = row.Last().Box.X;
+                float step = (right - left) / (row.Count - 1);
+                if (Math.Abs((left + right) * .5f - .5f * f.Width) > .085f * f.Width ||
+                    step < .09 * f.Width || step > .36 * f.Width) continue;
+                bool aligned = true;
+                for (int j = 1; j < row.Count; j++)
+                {
+                    Box a = row[j - 1].Box, b = row[j].Box;
+                    if (a.Right > b.Left || Math.Abs(b.X - a.X - step) > .25 * step) aligned = false;
+                }
+                if (aligned && !rows.Any(r => r.SequenceEqual(row))) rows.Add(row);
+            }
+            if (rows.Count != 1) return;
+            foreach (var h in rows[0])
+            {
+                // Place each strip above the printed title, preserving its horizontal centre.
+                scene.Cards.Add(new SeenCard { Id = h.Id, Label = lex.Names[h.Id],
+                    TitleCenter = h.Box.Y / f.Height,
+                    X = h.Box.X / f.Width, Y = Math.Max(.065f, (float)h.Box.Top / f.Height - .055f) });
+            }
+            scene.Status = "识别到 " + scene.Cards.Count + " 张候选" +
+                (rows[0].Any(h => h.Repaired) ? " · 含一处近似匹配，请核对" : "");
+        }
+
+        private static Scene Closed(string message) { return new Scene { Status = message }; }
+
+        // Some drafts display only player slots. A sparse numbered column
+        // confirms the stage, but cannot supply hero identities on its own.
+        private static bool OpponentColumn(List<Box> boxes, ScanFrame f)
+        {
+            var slots = boxes.Where(b => b.X > f.Width * .75 &&
+                b.Token.Length == 3 && b.Token.StartsWith("对手", StringComparison.Ordinal) &&
+                b.Token[2] >= '1' && b.Token[2] <= '5').OrderBy(b => b.Y).ToList();
+            if (slots.Count < 3 || slots.Count > 5 || slots.Max(b => b.X) - slots.Min(b => b.X) > .05 * f.Width)
+                return false;
+            for (int i = 1; i < slots.Count; i++)
+            {
+                int gap = slots[i].Token[2] - slots[i - 1].Token[2];
+                if (gap <= 0) return false;
+                float step = (slots[i].Y - slots[i - 1].Y) / gap;
+                if (step < .06 * f.Height || step > .2 * f.Height) return false;
+            }
+            return true;
+        }
+
+        private static string CentralName(Box b, ScanFrame f, Lexicon lex)
+        {
+            // A card border sometimes joins a title as a horizontal stroke.
+            if (b.Token.Length >= 4 && b.Token[0] == '一' && b.X > f.Width * .2 && b.X < f.Width * .8 &&
+                b.Height >= .02 * f.Height && b.Right - b.Left >= b.Height * b.Token.Length &&
+                !lex.Heroes.ContainsKey(b.Token)) return b.Token.Substring(1);
+            return b.Token;
+        }
+
+        // The large header can be lost when a badge overlaps it. Require a
+        // coherent row of three *distinct* heroes plus game and draft cues.
+        private static bool DraftRow(List<Box> boxes, ScanFrame f, Lexicon lex, out Box border)
+        {
+            border = null;
+            var names = boxes.Where(b => b.X > f.Width * .2 && b.X < f.Width * .8 &&
+                b.Y > f.Height * .2 && b.Y < f.Height * .75 &&
+                b.Token.Length >= 2 && lex.Heroes.ContainsKey(CentralName(b, f, lex)) &&
+                lex.Heroes[CentralName(b, f, lex)] > 0).ToList();
+            foreach (var b in names)
+            {
+                var row = names.Where(n => Math.Abs(b.Y - n.Y) <= f.Height * .06).OrderBy(n => n.X).ToList();
+                if (row.Count != 3 || row.Select(n => lex.Heroes[CentralName(n, f, lex)]).Distinct().Count() != 3 ||
+                    row.Count(n => !lex.Heroes.ContainsKey(n.Token)) > 1) continue;
+                float span = row[2].X - row[0].X;
+                if (span >= f.Width * .23 && Math.Abs((row[0].X + row[2].X) / 2 - row[1].X) < span * .15)
+                {
+                    border = row.FirstOrDefault(n => !lex.Heroes.ContainsKey(n.Token));
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // A small sidebar label can be merged into the player's statistics.
+        // Only accept one full, delimited hero title in a recognised stat row.
+        private static int DraftHero(Box b, int width, Lexicon lex)
+        {
+            int id;
+            if (lex.Heroes.TryGetValue(b.Token, out id)) return id;
+            if (b.Right > width * .32 || !b.Token.StartsWith("个人近", StringComparison.Ordinal) ||
+                b.Text.IndexOfAny(new[] { '%', '％', '|', '丨', '｜' }) < 0 || !b.Token.Any(char.IsDigit)) return -1;
+            int candidate = -1;
+            var separators = new[] { '%', '％', '|', '丨', '｜', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' };
+            foreach (var part in b.Text.Normalize(NormalizationForm.FormKC).Split(separators))
+            {
+                string token = Key(part);
+                if (token.Length < 3 || !lex.Heroes.TryGetValue(token, out id) || id <= 0) continue;
+                if (candidate > 0 && id != candidate) return -1;
+                candidate = id;
+            }
+            return candidate;
+        }
+
+        // Only canonical titles are repairable here. Never fuzzy-match a
+        // player name, alias, short prefix, portrait label or role badge.
+        private static int TitleMatch(string key, Lexicon lex)
+        {
+            int id;
+            if (key.Length < 3 || key.Length > 10) return -1;
+            if (lex.Titles.TryGetValue(key, out id)) return id;
+            if (lex.Heroes.ContainsKey(key)) return -1;
+            id = -1;
+            foreach (var t in lex.Titles)
+            {
+                string title = t.Key;
+                if (t.Value <= 0 || title.Length < 4) continue;
+                bool ok = false;
+                if (title.Length == key.Length)
+                {
+                    int diff = 0;
+                    for (int i = 0; i < title.Length; i++) if (title[i] != key[i]) diff++;
+                    ok = diff == 1;
+                }
+                else if (title.Length == key.Length + 1)
+                {
+                    // A missing interior glyph is safer than a truncated edge.
+                    for (int i = 1; i < title.Length - 1; i++)
+                        if (title.Remove(i, 1) == key) { ok = true; break; }
+                }
+                if (!ok) continue;
+                if (id > 0 && id != t.Value) return -1;
+                id = t.Value;
+            }
+            return id;
+        }
+
+        private static bool RecoverRoster(List<Box> boxes, ScanFrame f, Lexicon lex, List<int> heroes)
+        {
+            var left = boxes.Where(b => b.Left > f.Width * .055 && b.Right < f.Width * .27 &&
+                b.Y > f.Height * .12 && b.Y < f.Height * .74).ToList();
+            var stats = left.Where(b => b.Height <= .028 * f.Height && b.Token.Any(char.IsDigit) &&
+                (b.Token.Contains("近") || b.Token.Contains("局") || b.Text.IndexOfAny(new[] { '%', '％', '|', '丨' }) >= 0))
+                .OrderBy(b => b.Y).ToList();
+            var rows = new List<Box>();
+            foreach (var b in stats)
+                if (!rows.Any(r => Math.Abs(b.Y - r.Y) < .035 * f.Height)) rows.Add(b);
+            if (rows.Count < 3 || rows.Count > 5) return false;
+            bool repaired = false;
+            foreach (var r in rows)
+            {
+                var ids = new HashSet<int>();
+                bool exact = false;
+                foreach (var b in left)
+                {
+                    float gap = (r.Y - b.Y) / f.Height;
+                    string key;
+                    if (gap > .034 && gap < .075 && b.Left < .13 * f.Width && b.Height >= .016 * f.Height)
+                    {
+                        // Title column above the row. Stop at a punctuation boundary.
+                        key = Key(b.Text.Split('；', ';', '，', ',', '|', '丨')[0]);
+                        if (key.Length < 4 || key.Any(char.IsDigit)) continue;
+                    }
+                    else if (Math.Abs(gap) <= .018 && b.Token.Any(char.IsDigit) &&
+                        b.Right > .185 * f.Width && b.Height < .028 * f.Height)
+                    {
+                        // A split percentage and title, or an entire merged
+                        // stats row. The name must occupy a delimited field.
+                        var runs = b.Text.Normalize(NormalizationForm.FormKC).Split(
+                            '%', '|', '丨', '《', '》', '0','1','2','3','4','5','6','7','8','9');
+                        key = runs.Skip(1).Select(Key).LastOrDefault(k => k.Length >= 3);
+                        if (key == null || key.Contains("局") || key.Contains("近")) continue;
+                        if (!lex.Titles.ContainsKey(key) && b.Text.IndexOfAny(
+                            new[] { '%', '％', '|', '丨', '｜', '《', '》' }) < 0) continue;
+                    }
+                    else continue;
+                    int id = TitleMatch(key, lex);
+                    if (id <= 0) continue;
+                    ids.Add(id);
+                    exact |= lex.Titles.ContainsKey(key);
+                }
+                if (ids.Count == 1 && !heroes.Contains(ids.First()))
+                {
+                    heroes.Add(ids.First());
+                    repaired |= !exact;
+                }
+            }
+            return repaired;
+        }
+
+        // Practice reserves the ornament above the title. No image data or
+        // OCR text is kept in the scene, only the panel placement decision.
+        private static bool PracticeSurface(List<Box> boxes)
+        {
+            return boxes.Any(b => b.Token.Contains("模拟卡面") || b.Token.Contains("海斗助手") ||
+                b.Token.Contains("已重随") || b.Token.Contains("逐卡重随") || b.Token.Contains("切换张数"));
+        }
+
+        // Empty primary OCR can proceed only with a complete native layout
+        // and both evidence channels. CardFusion still validates every column.
+        private static bool CanFuseWithoutLines(ScanFrame f)
+        {
+            int n=f.CardLayout;
+            if ((n!=3 && n!=4) || f.CardText==null || f.CardText.Count<n || f.CardText.Count>256 ||
+                f.IconScores==null || f.IconScores.Count!=n || f.Bench==null || f.Bench.Count!=0) return false;
+            foreach (var line in f.CardText)
+            {
+                if (line==null || string.IsNullOrWhiteSpace(line.Text) || line.Text.Length>256 ||
+                    line.X<0 || line.Y<0 || line.Width<=0 || line.Height<=0 ||
+                    line.Width>f.Width-line.X || line.Height>f.Height-line.Y) return false;
+                string text=line.Text.Replace(" ","");
+                if (text=="装备商店" || text=="物品商店" || text=="选择英雄" ||
+                    text=="备战席" || text=="锁定英雄" || text=="点击锁定") return false;
+            }
+            for (int i=0;i<n;i++)
+            {
+                Dictionary<int,float> scores;
+                if (!f.IconScores.TryGetValue(n*10+i,out scores) || scores==null || scores.Count==0 ||
+                    scores.Any(p=>p.Key<=0 || !(p.Value>=0 && p.Value<=1))) return false;
+            }
+            return true;
+        }
+
+        public static Scene Analyze(ScanFrame frame)
+        {
+            if (frame == null || !string.IsNullOrEmpty(frame.Error)) return Closed("未获取有效画面");
+            if (frame.Width < 320 || frame.Height < 180 || frame.Width > 32768 || frame.Height > 32768 ||
+                frame.Lines == null || frame.Lines.Count > 1024) return Closed("画面尺寸或识别结果异常");
+            if (frame.Lines.Count == 0 && !CanFuseWithoutLines(frame)) return Closed("画面中未识别到文字");
+            try
+            {
+                var scene = new Scene();
+                var lex = new Lexicon();
+                var boxes = Boxes(frame, lex);
+                ReadOwned(boxes, lex, scene);
+                ReadCards(frame, boxes, lex, scene);
+                if (scene.Cards.Count > 0) scene.PracticeSurface = PracticeSurface(boxes);
+                var tokens = new HashSet<string>(boxes.Select(b => b.Token));
+                Box border;
+                bool central = DraftRow(boxes, frame, lex, out border) &&
+                    tokens.Overlaps(new[] { "海克斯大乱斗", "极地大乱斗", "大乱斗" }) &&
+                    tokens.Overlaps(new[] { "可用", "正在选用", "点击锁定", "蓝方阵营", "红方阵营" });
+                bool draft = tokens.Overlaps(new[] { "选择英雄", "请选择英雄", "请选择你的英雄", "选择你的英雄",
+                    "英雄选择", "锁定英雄", "点击锁定", "备战席", "交换英雄", "重新随机", "重新随机选择", "待选英雄" })
+                    || central || OpponentColumn(boxes, frame);
+                // A lone 道具商店 may be a tooltip outside the shop panel.
+                // Require a second distinct control, not a duplicate OCR box.
+                bool shop = tokens.Overlaps(new[] { "装备商店", "商店", "物品商店" }) ||
+                    tokens.Intersect(new[] { "道具商店", "推荐装备", "所有装备", "全部物品", "所有物品", "装备方案",
+                        "配装方案", "可合成为", "选择一件装备以合成", "常规配装", "装备不可用",
+                        "物品套装", "购买", "出售", "撤销", "可合成", "合成所需" }).Count() >= 2;
+                if ((draft && shop) || ((draft || shop) && scene.Cards.Count > 0))
+                    return Closed("场景信号冲突，已隐藏提示");
+                if (draft)
+                {
+                    foreach (var b in boxes)
+                    {
+                        int id = DraftHero(b, frame.Width, lex);
+                        if (id <= 0 && b == border)
+                            lex.Heroes.TryGetValue(CentralName(b, frame, lex), out id);
+                        if (id > 0 && !scene.Heroes.Contains(id))
+                            scene.Heroes.Add(id);
+                    }
+                    bool repaired = RecoverRoster(boxes, frame, lex, scene.Heroes);
+                    if (scene.Heroes.Count == 0) return Closed("选人画面未确认英雄");
+                    scene.Status = "选人 · 识别到 " + scene.Heroes.Count + " 位可见英雄" +
+                        (repaired ? " · 称号有近似匹配，请核对" : "");
+                }
+                else if (shop)
+                {
+                    scene.Shop = true;
+                    scene.Status = "识别到装备商店";
+                }
+                else
+                {
+                    CardFusion.Apply(frame, scene);
+                    if (scene.Cards.Count > 0) scene.PracticeSurface = PracticeSurface(boxes);
+                }
+                if (scene.Owned.Count > 0) scene.Status += (scene.Status.Length > 0 ? " · " : "") + "已选 " + scene.Owned.Count + " 张";
+                if (scene.Status.Length == 0) scene.Status = "未确认场景，请手动核对";
+                return scene;
+            }
+            catch (ArgumentException) { return Closed("识别文字异常，已隐藏提示"); }
+        }
+
+        // This path is deliberately stricter than Analyze. The caller must
+        // independently verify window identity, pixel size, age and foreground.
+        private static readonly string[] PartialConflicts = {
+            "商店", "购买", "出售", "撤销", "推荐装备", "所有装备", "全部物品", "所有物品", "装备方案",
+            "配装方案", "可合成", "装备以合成", "常规配装", "装备不可用", "物品套装", "合成所需",
+            "选择英雄", "选择你的英雄", "英雄选择", "锁定英雄", "点击锁定", "备战席", "交换英雄",
+            "重新随机", "待选英雄", "正在选用", "对手", "已选", "已获得", "已拥有", "已有", "我的海克斯",
+            "我的强化符文", "结算", "再来一局", "游戏结束"
+        };
+
+        public static Scene PartialCards(ScanFrame current, Scene previous)
+        {
+            if (previous == null || previous.Partial != null || previous.Shop || previous.Cards == null ||
+                previous.Cards.Count != 3 || previous.Heroes == null || previous.Heroes.Count != 0 ||
+                previous.Owned == null || previous.Owned.Count != 0 || (previous.Status ?? "").Contains("近似") ||
+                (previous.Status ?? "").Contains("演示") || current == null || !string.IsNullOrEmpty(current.Error) ||
+                current.Lines == null || current.Lines.Count < 2 || current.Lines.Count > 1024 ||
+                current.Width < 320 || current.Height < 180 || current.Width > 32768 || current.Height > 32768 ||
+                current.Bench == null || current.Bench.Count != 0) return null;
+            try
+            {
+                var lex = new Lexicon();
+                if (previous.Cards.Any(c => c == null || !(c.X >= .055f && c.X <= .945f &&
+                    c.Y >= .065f && c.Y <= .755f) || !lex.Names.ContainsKey(c.Id) || lex.Names[c.Id] != c.Label) ||
+                    previous.Cards.Select(c => c.Id).Distinct().Count() != 3) return null;
+                var old = previous.Cards.OrderBy(c => c.X).ToArray();
+                float pitch = (old[2].X - old[0].X) / 2;
+                if (pitch < .09f || pitch > .36f || Math.Abs((old[2].X + old[0].X) * .5f - .5f) > .085f ||
+                    Math.Abs(old[1].X - old[0].X - pitch) > pitch * .20f ||
+                    old.Max(c => c.Y) - old.Min(c => c.Y) > .027f) return null;
+
+                int w = current.Width, h = current.Height;
+                foreach (var line in current.Lines)
+                {
+                    if (line == null || line.Text == null || line.Text.Length > 256 || line.X < 0 || line.Y < 0 ||
+                        line.Width <= 0 || line.Height <= 0 || line.Width > w - line.X || line.Height > h - line.Y)
+                        return null;
+                    string key = Key(line.Text);
+                    if (IsOwned(key) || PartialConflicts.Any(key.Contains) || lex.Heroes.ContainsKey(key)) return null;
+                }
+                var boxes = Boxes(current, lex);
+                var hits = new List<Hit>();
+                foreach (var b in boxes)
+                {
+                    if (IsOwned(b.Token) || PartialConflicts.Any(b.Token.Contains) ||
+                        DraftHero(b, w, lex) > 0) return null;
+                    bool fuzzy;
+                    int id = lex.Match(b.Token, out fuzzy);
+                    if (id <= 0) continue;
+                    if (fuzzy || b.Y < .12 * h || b.Y > .81 * h || b.X < .055 * w || b.X > .945 * w ||
+                        b.Height > .1 * h || b.Right - b.Left > .33 * w) return null;
+                    hits.Add(new Hit { Box = b, Id = id });
+                }
+                if (hits.Count != 2 || hits[0].Id == hits[1].Id ||
+                    Math.Max(hits[0].Box.Height, hits[1].Box.Height) > 1.6f * Math.Min(hits[0].Box.Height, hits[1].Box.Height))
+                    return null;
+                var ordered = hits.OrderBy(t => t.Box.X).ToArray();
+                if (ordered[0].Box.Right >= ordered[1].Box.Left) return null;
+                var result = new Scene { Status = "仅识别两张 · 其余位置未确认" };
+                int lastSlot = -1;
+                bool same = false;
+                foreach (var hit in ordered)
+                {
+                    float x = hit.Box.X / w, top = (float)hit.Box.Top / h;
+                    float y = Math.Max(.065f, top - .055f);
+                    int slot = Array.FindIndex(old, c => Math.Abs(c.X - x) <= Math.Min(.018f, pitch * .10f) &&
+                        Math.Abs(c.Y - y) <= .012f);
+                    if (slot <= lastSlot || Math.Abs(old[slot].Y + .055f - top) > .012f) return null;
+                    if (old[slot].Id == hit.Id) same = true;
+                    else if (old.Any(c => c.Id == hit.Id)) return null;
+                    lastSlot = slot;
+                    result.Cards.Add(new SeenCard { Id = hit.Id, Label = lex.Names[hit.Id], X = x, Y = y,
+                        TitleCenter = hit.Box.Y / h });
+                }
+                if (!same || Math.Abs(result.Cards[0].Y - result.Cards[1].Y) > .027f) return null;
+                float safePitch = Math.Min(old[1].X - old[0].X, old[2].X - old[1].X);
+                result.Partial = new PartialLayout(current, safePitch, result.Cards);
+                result.PracticeSurface = previous.PracticeSurface || PracticeSurface(boxes);
+                return result;
+            }
+            catch (ArgumentException) { return null; }
+        }
+
+        public static Scene Demo(int heroId)
+        {
+            var scene = Closed("演示 · 暂无可用样本");
+            if (!Book.Heroes.Any(h => h.Id == heroId)) return scene;
+            var names = Book.Augments.ToDictionary(a => a.Id, a => a.Name);
+            var ids = Book.Stats(heroId, 0, new int[0]).Where(s => s.Count > 0 && names.ContainsKey(s.Id))
+                .OrderByDescending(s => s.Count).Select(s => s.Id).Distinct().Take(3).ToArray();
+            if (ids.Length != 3) return scene;
+            for (int i = 0; i < ids.Length; i++)
+                scene.Cards.Add(new SeenCard { Id = ids[i], Label = names[ids[i]], X = .26f + .24f * i, Y = .34f });
+            scene.Status = "演示 · 三张候选来自当前英雄的全轮次统计";
+            return scene;
+        }
+    }
+}
