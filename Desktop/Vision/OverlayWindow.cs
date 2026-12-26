@@ -23,8 +23,12 @@ namespace HexDesk
         internal Rectangle Corners, Badge;
         internal string Name, Source, Hint;
         internal Stat Row;
+        internal HeroComparison Comparison;
         internal bool Docked, Approximate;
         internal ShopHud Shop;
+        internal int DraftHero, BenchSlot=-1;
+        internal Hero[] Roster;
+        internal int PriorityCount, Columns;
     }
 
     // Layout and painting use native client pixels.
@@ -176,6 +180,7 @@ namespace HexDesk
                     Stat stat;
                     stats.TryGetValue(c.Id, out stat);
                     string name = Book.Augments.First(a => a.Id == c.Id).Name;
+                    var comparison=HeroComparison.For(hero,stat);
                     string first = stat == null || string.IsNullOrEmpty(stat.Tier) ? name : stat.Tier + "   " + name;
                     var content = new List<string> { first };
                     int warning = -1, link = -1;
@@ -183,6 +188,7 @@ namespace HexDesk
                     else
                     {
                         content.Add("胜率 " + Percent(stat.Win) + "     选取率 " + Percent(stat.Pick));
+                        if(comparison!=null) content.Add(comparison.Detail);
                         if (stat.Count < SmallSample) warning = content.Count;
                         content.Add(stat.Count.ToString("N0", CultureInfo.InvariantCulture) + " 局" +
                             (warning >= 0 ? "  ·  小样本" : ""));
@@ -218,7 +224,7 @@ namespace HexDesk
                         if (badge.Bottom >= y-3 && !dock) badge = Rectangle.Empty;
                     }
                     result.Add(new Strip { Area = bounds, Scale = width/264f, Corners = frame, Badge = badge,
-                        Name = name, Source = source, Hint = hintText, Row = stat, Docked = dock, Approximate = approximate,
+                        Name = name, Source = source, Hint = hintText, Row = stat, Comparison = comparison, Docked = dock, Approximate = approximate,
                         Featured = notice == "本组高胜率", WarningLine = warning, LinkLine = link,
                         Lines = content.ToArray(), Notice = notice });
                 }
@@ -243,13 +249,7 @@ namespace HexDesk
                         (route.Count < SmallSample ? "  ·  小样本" : ""));
                 }
             }
-            else
-            {
-                lines.Add("可见英雄  /  快照胜率与样本");
-                foreach (var b in Book.Heroes.Where(b => scene.Heroes.Contains(b.Id) && b.Count > 0)
-                    .OrderByDescending(b => b.Win).ThenByDescending(b => b.Count).Take(5))
-                    lines.Add(b.Name + "    " + Sample(b.Win, b.Count));
-            }
+            else return DraftRates(size,scene);
             if (lines.Count < 2) return result;
             int inset = (int)Math.Round(16 * scale);
             int panelWidth = (int)Math.Min(w * .52, (scene.Shop ? 410 : 306) * scale);
@@ -257,6 +257,127 @@ namespace HexDesk
             result.Add(new Strip { Area = new Rectangle(w - inset - panelWidth, inset, panelWidth, panelHeight),
                 Scale = scale, Lines = lines.ToArray() });
             return result;
+        }
+
+        private static List<Strip> DraftRates(Size size,Scene scene)
+        {
+            var result=new List<Strip>();
+            int w=size.Width,h=size.Height;
+            if(scene.DraftWidth!=0 && (scene.DraftWidth!=w || scene.DraftHeight!=h)) return result;
+            var known=Book.Heroes.Where(hero=>hero.Count>0 && hero.Win>=0 && hero.Win<=1 &&
+                scene.Heroes.Contains(hero.Id)).ToDictionary(hero=>hero.Id);
+            if(known.Count==0) return result;
+            var priority=scene.Choices.Select(a=>a.Id).Concat(new[]{scene.FocusHero})
+                .Where(known.ContainsKey).Distinct().ToArray();
+            var roster=priority.Concat(scene.Heroes).Distinct().Where(known.ContainsKey).Select(id=>known[id]).ToArray();
+            // The upper right area sits outside the ten-slot bench and the
+            // central choice controls. Keep the top window controls clear.
+            float scale=Math.Min(3.5f,Math.Max(.74f,Math.Min(w/1280f,h/720f)));
+            int cols=roster.Length>6 && w>=850 ? 2 : 1;
+            int panelW=Math.Min((int)(w*.201f),(int)Math.Round((cols==2?256:179)*scale));
+            if(w<850) panelW=Math.Max(panelW,Math.Min(w/3,136));
+            int lineH=(int)Math.Round(23*scale),headH=(int)Math.Round(27*scale);
+            int rows=(roster.Length+cols-1)/cols;
+            if(rows*lineH+headH>.73*h) lineH=(int)((.73*h-headH)/rows);
+            if(lineH<11) return result;
+            var panel=new Rectangle((int)(w*.945f)-panelW,(int)(h*.083f),panelW,headH+rows*lineH);
+            string header="英雄胜率"+(scene.Status.Contains("近似")?" · 请核对":priority.Length==3?" · 可选在前":
+                priority.Length==1?" · 中央在前":"");
+            result.Add(new Strip{Area=panel,Scale=scale,Roster=roster,PriorityCount=priority.Length,Columns=cols,
+                Lines=new[]{header}.Concat(roster.Select(a=>a.Name+"  "+Percent(a.Win))).ToArray()});
+            if(scene.DraftWidth!=w || scene.DraftHeight!=h) return result;
+            var bounds=new Rectangle(Point.Empty,size);
+            Func<Rectangle,bool> clear=r=>bounds.Contains(r) && !result.Any(x=>r.IntersectsWith(x.Area)) &&
+                !scene.Obstacles.Any(o=>r.IntersectsWith(Rectangle.FromLTRB(o.Left,o.Top,o.Right,o.Bottom)));
+            if(w>=960 && h>=540 && Math.Abs(w*9-h*16)<=h/4)
+            {
+                // Same pixel grid as the detector. The area directly under the
+                // artwork may contain a name. Leave space for that caption.
+                for(int slot=0;slot<10;slot++)
+                {
+                    int id=scene.BenchSlots[slot];
+                    if(!known.ContainsKey(id) || scene.BenchSlots.Count(v=>v==id)!=1) continue;
+                    int x=(int)Math.Round((640.5+(slot-4.5)*58.6)*w/1280.0);
+                    int width=(int)Math.Round(w*54/1280.0),height=(int)Math.Round(h*19/720.0);
+                    foreach(int y in new[]{80,83,86})
+                    {
+                        var r=new Rectangle(x-width/2,(int)Math.Round(y*h/720.0),width,height);
+                        if(!clear(r)) continue;
+                        result.Add(new Strip{Area=r,Scale=scale,DraftHero=id,BenchSlot=slot,
+                            Lines=new[]{Percent(known[id].Win)}});
+                        break;
+                    }
+                }
+            }
+            // Only a coherent row has per-choice anchoring. Never use a roster
+            // index, the user's previous hero, or a guessed card centre as an ID.
+            if(scene.Choices.Length!=3 || priority.Length!=3 || h<480) return result;
+            var choices=new List<Strip>();
+            foreach(var a in scene.Choices)
+            {
+                if(!known.ContainsKey(a.Id) || a.Bottom-a.Top<.012*h || a.Bottom-a.Top>.082*h ||
+                    a.Right-a.Left>.195*w || a.Left<.15*w || a.Right>.85*w ||
+                    a.Top<.16*h || a.Bottom>.77*h) return result;
+                int width=(int)Math.Round(98*scale),height=(int)Math.Round(23*scale);
+                int gap=Math.Max(2,(int)Math.Round(3*scale));
+                var under=new Rectangle(Math.Max(a.Left,(a.Left+a.Right-width)/2),a.Bottom+gap,width,height);
+                var beside=new Rectangle(a.Right+gap,(a.Top+a.Bottom-height)/2,width,height);
+                var r=clear(under)?under:beside;
+                if(!clear(r) || choices.Any(other=>r.IntersectsWith(other.Area))) return result;
+                choices.Add(new Strip{Area=r,Scale=scale,DraftHero=a.Id,
+                    Lines=new[]{"胜率 "+Percent(known[a.Id].Win)}});
+            }
+            result.AddRange(choices);
+            return result;
+        }
+
+        private static void DraftText(Graphics g,string value,RectangleF box,float size,Color color,
+            bool bold,StringAlignment align)
+        {
+            using(var font=new Font("Microsoft YaHei UI",size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
+            {
+                var measure=g.MeasureString(value,font);
+                float factor=Math.Min(1,Math.Min(box.Width/(measure.Width+1),box.Height/(measure.Height+1)));
+                Caption(g,value,box.X,box.Y,box.Width,box.Height,size*factor,color,bold,align);
+            }
+        }
+        private static void DrawDraft(Graphics g,Strip s)
+        {
+            var r=s.Area;
+            float u=s.Scale;
+            using(var panel=new SolidBrush(Color.FromArgb(8,24,36)))
+            using(var line=new SolidBrush(Color.FromArgb(36,80,91)))
+            using(var emphasis=new SolidBrush(Color.FromArgb(16,54,62)))
+            {
+                if(s.Roster==null)
+                {
+                    bool choice=s.BenchSlot<0;
+                    g.FillRectangle(choice?emphasis:panel,r);
+                    using(var pen=new Pen(choice?Jade:Color.FromArgb(71,142,147),Math.Max(1,u)))
+                        g.DrawRectangle(pen,r.X,r.Y,r.Width-1,r.Height-1);
+                    DraftText(g,s.Lines[0],r,(choice?16:14)*u,choice?Paper:Jade,true,StringAlignment.Center);
+                    return;
+                }
+                g.FillRectangle(panel,r);
+                int head=(int)Math.Round(27*u);
+                g.FillRectangle(emphasis,r.X,r.Y,r.Width,head);
+                DraftText(g,s.Lines[0],new RectangleF(r.X+7*u,r.Y,r.Width-14*u,head),14*u,Paper,true,StringAlignment.Near);
+                int rows=(s.Roster.Length+s.Columns-1)/s.Columns;
+                float colW=r.Width/(float)s.Columns, rowH=(r.Height-head)/(float)rows;
+                for(int i=0;i<s.Roster.Length;i++)
+                {
+                    var hero=s.Roster[i];
+                    bool priority=i<s.PriorityCount;
+                    float left=r.Left+(i%s.Columns)*colW,top=r.Top+head+(i/s.Columns)*rowH;
+                    float rateW=Math.Min(colW*.44f,56*u);
+                    if(priority)g.FillRectangle(emphasis,left,top,colW,rowH);
+                    g.FillRectangle(line,left,top,colW,Math.Max(1,u*.65f));
+                    DraftText(g,hero.Name,new RectangleF(left+5*u,top,colW-rateW-6*u,rowH),13*u,
+                        priority?Amber:Paper,priority,StringAlignment.Near);
+                    DraftText(g,Percent(hero.Win),new RectangleF(left+colW-rateW,top,rateW-4*u,rowH),
+                        13.5f*u,Jade,true,StringAlignment.Far);
+                }
+            }
         }
 
         internal static List<Route> ShopRoutes(IEnumerable<Route> raw)
@@ -398,7 +519,7 @@ namespace HexDesk
                 }
                 for (int n=0;n<6;n++) Edge(g,Hue(ink,14),1,new PointF(190+11*n,77),new PointF(244+11*n,23));
                 Edge(g,Hue(ink,108),1,new PointF(0,23),new PointF(264,23));
-                Edge(g,Hue(ink,88),1,new PointF(150,31),new PointF(150,68));
+                Edge(g,Hue(ink,88),1,new PointF(166,29),new PointF(166,46));
                 g.DrawPath(edge,cut);
             }
             var top=HeaderFit(g,s);
@@ -419,13 +540,19 @@ namespace HexDesk
             if (row==null) Caption(g,"暂无样本",54,24,94,49,16,Silver,true);
             else
             {
-                Caption(g,"胜率",53,23,80,19,12,notice ? ink:Silver);
-                string win = Percent(row.Win);
-                Caption(g,win,51,37,99,36,win.Length>5 ? 23:28,Paper,true);
-                Caption(g,"选取率",155,28,49,21,12.5f,Silver);
-                Caption(g,Percent(row.Pick),200,27,56,22,13.5f,Paper,true,StringAlignment.Far);
-                string count = row.Count.ToString("N0",CultureInfo.InvariantCulture)+" 局";
-                Caption(g,(s.WarningLine>=0 ? "小样本 · " : "")+count,151,49,104,22,12.3f,
+                Caption(g,"胜率",52,25,32,25,12.5f,Silver);
+                string win=Percent(row.Win);
+                Caption(g,win,81,22,84,31,win.Length>5?18:22,Paper,true);
+                Caption(g,"选取",170,25,31,25,12.5f,Silver);
+                Caption(g,Percent(row.Pick),198,25,58,25,13.5f,Paper,true,StringAlignment.Far);
+                var cmp=s.Comparison;
+                if(cmp!=null)
+                {
+                    Color tone=s.WarningLine>=0?Amber:cmp.Points>0?Jade:cmp.Points<0?Color.FromArgb(255,165,153):Silver;
+                    Caption(g,cmp.Short,52,49,124,22,cmp.Short.Length>=16?11.8f:13f,tone);
+                }
+                string count=row.Count.ToString("N0",CultureInfo.InvariantCulture)+"局";
+                Caption(g,(s.WarningLine>=0?"小样本 ":"")+count,176,49,79,22,12f,
                     s.WarningLine>=0 ? Amber:Silver,false,StringAlignment.Far);
             }
             Edge(g,ink,1.8f,new PointF(16,75),new PointF(44,75));
@@ -457,6 +584,7 @@ namespace HexDesk
                 Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center })
             foreach (var strip in strips)
             {
+                if(strip.Roster!=null || strip.DraftHero>0) { DrawDraft(g,strip);continue; }
                 if (strip.Shop != null) { DrawShop(g,strip); continue; }
                 if (strip.Name != null) { Hud(g,strip); continue; }
                 Rectangle rect = strip.Area;

@@ -28,6 +28,33 @@ namespace HexDesk
         public string Hint = "", Tier = "";
     }
 
+    // A round-specific card observation compared with the same hero's
+    // overall rate in this snapshot. Neither population is a control group.
+    internal sealed class HeroComparison
+    {
+        internal readonly decimal BaseRate, CardRate, Points;
+        private HeroComparison(Hero hero,Stat card)
+        {
+            BaseRate=(decimal)hero.Win*100;
+            CardRate=(decimal)card.Win*100;
+            Points=CardRate-BaseRate;
+        }
+        internal static HeroComparison For(Hero hero,Stat card)
+        {
+            if(hero==null || card==null || hero.Count<=0 || card.Count<=0 ||
+                !(hero.Win>=0 && hero.Win<=1 && card.Win>=0 && card.Win<=1)) return null;
+            return new HeroComparison(hero,card);
+        }
+        private string Difference(bool compact)
+        {
+            if(Points==0) return "持平";
+            string format=compact && Math.Abs(Points)>=.1m ? "+0.0;-0.0" : "+0.00;-0.00";
+            return Points.ToString(format,CultureInfo.InvariantCulture)+(compact?"点":" 个百分点");
+        }
+        internal string Short => "英雄 "+BaseRate.ToString("0.0",CultureInfo.InvariantCulture)+"%  "+Difference(true);
+        internal string Detail => "较英雄整体 "+BaseRate.ToString("0.00",CultureInfo.InvariantCulture)+"%   "+Difference(false);
+    }
+
     public sealed class Combo
     {
         public int First, Second, Count;

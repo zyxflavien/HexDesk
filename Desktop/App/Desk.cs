@@ -47,7 +47,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  1.1.4    /    海克斯大乱斗";
+            Text="海斗助手  1.1.6    /    海克斯大乱斗";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;

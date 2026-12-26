@@ -13,10 +13,20 @@ namespace HexDesk
         internal float TitleCenter;
     }
 
+    internal sealed class DraftLabel
+    {
+        internal int Id,Left,Top,Right,Bottom;
+    }
+
     public sealed class Scene
     {
         public List<SeenCard> Cards = new List<SeenCard>();
         public List<int> Heroes = new List<int>();
+        internal readonly int[] BenchSlots = new int[10];
+        internal int DraftWidth,DraftHeight;
+        internal DraftLabel[] Choices = Array.Empty<DraftLabel>();
+        internal int FocusHero;
+        internal DraftLabel[] Obstacles = Array.Empty<DraftLabel>();
         public List<int> Owned = new List<int>();
         public bool Shop;
         public string Status = "";
@@ -350,9 +360,11 @@ namespace HexDesk
 
         // The large header can be lost when a badge overlaps it. Require a
         // coherent row of three *distinct* heroes plus game and draft cues.
-        private static bool DraftRow(List<Box> boxes, ScanFrame f, Lexicon lex, out Box border)
+        private static bool DraftRow(List<Box> boxes, ScanFrame f, Lexicon lex, out Box border,out Box[] candidates)
         {
             border = null;
+            candidates=Array.Empty<Box>();
+            Box[] first=null;
             var names = boxes.Where(b => b.X > f.Width * .2 && b.X < f.Width * .8 &&
                 b.Y > f.Height * .2 && b.Y < f.Height * .75 &&
                 b.Token.Length >= 2 && lex.Heroes.ContainsKey(CentralName(b, f, lex)) &&
@@ -365,11 +377,14 @@ namespace HexDesk
                 float span = row[2].X - row[0].X;
                 if (span >= f.Width * .23 && Math.Abs((row[0].X + row[2].X) / 2 - row[1].X) < span * .15)
                 {
-                    border = row.FirstOrDefault(n => !lex.Heroes.ContainsKey(n.Token));
-                    return true;
+                    if(first!=null && !first.SequenceEqual(row)) return true; // ambiguous placement
+                    first=row.ToArray();
                 }
             }
-            return false;
+            if(first==null) return false;
+            candidates=first;
+            border=first.FirstOrDefault(n=>!lex.Heroes.ContainsKey(n.Token));
+            return true;
         }
 
         // A small sidebar label can be merged into the player's statistics.
@@ -527,19 +542,24 @@ namespace HexDesk
                 if (scene.Cards.Count > 0) scene.PracticeSurface = PracticeSurface(boxes);
                 var tokens = new HashSet<string>(boxes.Select(b => b.Token));
                 Box border;
-                bool central = DraftRow(boxes, frame, lex, out border) &&
+                Box[] candidates;
+                bool central = DraftRow(boxes, frame, lex, out border,out candidates) &&
                     tokens.Overlaps(new[] { "海克斯大乱斗", "极地大乱斗", "大乱斗" }) &&
                     tokens.Overlaps(new[] { "可用", "正在选用", "点击锁定", "蓝方阵营", "红方阵营" });
                 bool draft = tokens.Overlaps(new[] { "选择英雄", "请选择英雄", "请选择你的英雄", "选择你的英雄",
                     "英雄选择", "锁定英雄", "点击锁定", "备战席", "交换英雄", "重新随机", "重新随机选择", "待选英雄" })
                     || central || OpponentColumn(boxes, frame);
+                // The portrait detector requires multiple independent selection cues.
+                // Keep its sparse positions separate from OCR-only identifications.
+                var bench=(frame.Bench ?? new List<int>()).Where(id=>Book.Heroes.Any(h=>h.Id==id)).Distinct().Take(10).ToArray();
+                draft |= bench.Length>0;
                 // A lone 道具商店 may be a tooltip outside the shop panel.
                 // Require a second distinct control, not a duplicate OCR box.
                 bool shop = tokens.Overlaps(new[] { "装备商店", "商店", "物品商店" }) ||
                     tokens.Intersect(new[] { "道具商店", "推荐装备", "所有装备", "全部物品", "所有物品", "装备方案",
                         "配装方案", "可合成为", "选择一件装备以合成", "常规配装", "装备不可用",
                         "物品套装", "购买", "出售", "撤销", "可合成", "合成所需" }).Count() >= 2;
-                if ((draft && shop) || ((draft || shop) && scene.Cards.Count > 0))
+                if ((draft && (shop || frame.CardLayout!=0 || scene.Owned.Count!=0)) || ((draft || shop) && scene.Cards.Count > 0))
                     return Closed("场景信号冲突，已隐藏提示");
                 if (draft)
                 {
@@ -552,7 +572,36 @@ namespace HexDesk
                             scene.Heroes.Add(id);
                     }
                     bool repaired = RecoverRoster(boxes, frame, lex, scene.Heroes);
+                    scene.Heroes=bench.Union(scene.Heroes).ToList();
                     if (scene.Heroes.Count == 0) return Closed("选人画面未确认英雄");
+                    scene.DraftWidth=frame.Width;
+                    scene.DraftHeight=frame.Height;
+                    for(int i=0;i<10;i++)
+                    {
+                        int id=frame.BenchSlots[i];
+                        if(id>0 && bench.Contains(id) && frame.BenchSlots.Count(x=>x==id)==1) scene.BenchSlots[i]=id;
+                    }
+                    // Store only validated coordinates and catalogue IDs, never the OCR strings.
+                    scene.Obstacles=boxes.Select(b=>new DraftLabel{Left=b.Left,Top=b.Top,Right=b.Right,Bottom=b.Bottom}).ToArray();
+                    if(candidates.Length==3)
+                    {
+                        scene.Choices=candidates.Select(b=>new DraftLabel {
+                            Id=lex.Heroes[CentralName(b,frame,lex)],Left=b.Left,Top=b.Top,Right=b.Right,Bottom=b.Bottom
+                        }).ToArray();
+                        if(border!=null) repaired=true;
+                    }
+                    else
+                    {
+                        // A single, large and centered exact name can be highlighted in
+                        // the list. It never sets the player's identity or the chosen hero.
+                        var exact=boxes.Where(b=>b.X>=.25f*frame.Width && b.X<=.75f*frame.Width &&
+                            b.Y>.20f*frame.Height && b.Y<.75f*frame.Height &&
+                            lex.Heroes.ContainsKey(b.Token) && lex.Heroes[b.Token]>0).ToArray();
+                        if(exact.Length==1 && Math.Abs(exact[0].X-.5f*frame.Width)<.06f*frame.Width &&
+                            exact[0].Height>=.025f*frame.Height && Book.Heroes.Any(h=>h.Id==lex.Heroes[exact[0].Token] &&
+                                (Key(h.Name)==exact[0].Token || Key(h.Title)==exact[0].Token)))
+                            scene.FocusHero=lex.Heroes[exact[0].Token];
+                    }
                     scene.Status = "选人 · 识别到 " + scene.Heroes.Count + " 位可见英雄" +
                         (repaired ? " · 称号有近似匹配，请核对" : "");
                 }

@@ -21,6 +21,8 @@ namespace HexDesk
         public int Width, Height;
         public List<OcrLine> Lines = new List<OcrLine>();
         public List<int> Bench = new List<int>();
+        // Fixed left-to-right slots. Zero means no reliable portrait at this location.
+        public readonly int[] BenchSlots = new int[10];
         public Dictionary<int, Dictionary<int, float>> IconScores = new Dictionary<int, Dictionary<int, float>>();
         public List<OcrLine> CardText = new List<OcrLine>();
         public int CardLayout;
@@ -210,7 +212,7 @@ namespace HexDesk
                 frame.Width = width;
                 frame.Height = height;
                 try { DetectBench(frame, pixels, width, height, stride); }
-                catch (Exception) { frame.Bench.Clear(); } // Optional detector fails closed.
+                catch (Exception) { frame.Bench.Clear();Array.Clear(frame.BenchSlots,0,10); } // Optional detector fails closed.
                 try
                 {
                     DetectCardIcons(frame, pixels, width, height, stride);

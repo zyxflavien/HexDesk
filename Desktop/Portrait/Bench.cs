@@ -12,13 +12,14 @@ namespace HexDesk
         {
             if (frame == null || frame.Bench == null) return;
             frame.Bench.Clear();
+            Array.Clear(frame.BenchSlots,0,frame.BenchSlots.Length);
             if (bgra == IntPtr.Zero || !String.IsNullOrEmpty(frame.Error) ||
                 width < 960 || height < 540 || width > 10000 || height > 10000 ||
                 Math.Abs(width * 9 - height * 16) > height / 4 ||
                 stride < width * 4 || (long)stride * height > Int32.MaxValue ||
                 !BenchMatcher.IsSelection(frame.Lines, width, height)) return;
 
-            BenchMatcher.Read(frame.Bench, bgra, width, height, stride);
+            BenchMatcher.Read(frame.Bench, frame.BenchSlots, bgra, width, height, stride);
         }
 
         private static class BenchMatcher
@@ -164,7 +165,7 @@ namespace HexDesk
                 return best >= .90 && best - second >= .12 ? id : 0;
             }
 
-            internal static void Read(List<int> result, IntPtr pixels, int width, int height, int stride)
+            internal static void Read(List<int> result, int[] slots, IntPtr pixels, int width, int height, int stride)
             {
                 Prepare(Book.Heroes);
                 if (references.Count < 2) return;
@@ -175,7 +176,16 @@ namespace HexDesk
                 {
                     double x = (640.5 + (slot - 4.5) * 58.6) * sx;
                     int id = Identify(Feature(pixels, stride, x, 35 * sy, 42 * sx, 42 * sy));
-                    if (id > 0 && !result.Contains(id)) result.Add(id);
+                    if(id<=0) continue;
+                    if(result.Contains(id))
+                    {
+                        // A repeated identity cannot safely identify either slot.
+                        int prior=Array.IndexOf(slots,id);
+                        if(prior>=0) slots[prior]=0;
+                        continue;
+                    }
+                    slots[slot]=id;
+                    result.Add(id);
                 }
             }
         }

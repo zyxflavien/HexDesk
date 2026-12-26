@@ -58,7 +58,7 @@ namespace HexDesk
             find=Search(sidebar,"英雄、称号或别名");
             find.TextChanged+=(s,e)=>FilterHeroes();
             find.KeyDown+=(s,e)=> { if (e.KeyCode==Keys.Enter && heroes.Count>0) { e.SuppressKeyPress=true; SelectHero(heroes[0].Id); } };
-            heroRows=Add(sidebar,new Rows(58) { Draw=DrawHero, Choose=(i,x)=>SelectHero(heroes[i].Id), EmptyText="试试英雄称号或别名",AccessibleName="英雄列表" });
+            heroRows=Add(sidebar,new Rows(58) { Draw=DrawHero, Tip=i=>heroes[i].Name+"  ·  "+heroes[i].Title+"\n胜率 "+Rate(heroes[i].Win)+"    "+Sample(heroes[i].Count), Choose=(i,x)=>SelectHero(heroes[i].Id), EmptyText="试试英雄称号或别名",AccessibleName="英雄列表" });
             profile=Add(this,new Canvas());
             profile.Paint+=(s,e)=>DrawProfile(e.Graphics);
             for (int i=0;i<5;i++)
@@ -387,7 +387,11 @@ namespace HexDesk
         }
         private string Info(Stat t)
         {
-            return t==null || t.Count==0?"本轮无统计":t.Tier+"  胜率 "+Rate(t.Win)+"  选取 "+Rate(t.Pick)+"  "+Sample(t.Count)+"\n"+t.Hint;
+            if(t==null || t.Count<=0) return "本轮无统计";
+            var comparison=HeroComparison.For(Hero,t);
+            string rate=comparison==null?Rate(t.Win):comparison.CardRate.ToString("0.00")+"%";
+            return t.Tier+"  胜率 "+rate+"  选取 "+Rate(t.Pick)+"  "+Sample(t.Count)+
+                (comparison==null?"":"\n"+comparison.Detail+"（"+Sample(Hero.Count)+"）")+"\n"+t.Hint;
         }
         private string Detail(int i)
         {
@@ -419,7 +423,9 @@ namespace HexDesk
             if (current) Fill(g,Mint,new Rectangle(0,r.Y,D(3),r.Height));
             Avatar(g,h.Id,new Rectangle(D(12),r.Y+D(10),D(38),D(38)));
             Write(g,h.Name,new Rectangle(D(60),r.Y+D(6),r.Width-D(66),D(24)),current?Mint:Ink.Text,15,true);
-            Write(g,h.Title+"  ·  "+Rate(h.Win),new Rectangle(D(60),r.Y+D(30),r.Width-D(65),D(20)),Soft,12);
+            int right=r.Width-D(7), metric=Math.Min(D(83),right-D(60));
+            Write(g,h.Title,new Rectangle(D(60),r.Y+D(30),right-metric-D(63),D(21)),Soft,12);
+            Write(g,h.Count>0?"胜率 "+Rate(h.Win):"暂无样本",new Rectangle(right-metric,r.Y+D(30),metric,D(21)),Mint,12,true,true);
         }
         private void DrawProfile(Graphics g)
         {
@@ -428,6 +434,11 @@ namespace HexDesk
             int w=profile.Width-D(350);
             Write(g,Identity+"  /  "+Hero.Title,new Rectangle(D(78),D(7),w,D(30)),Ink.Text,16,true);
             Write(g,"胜率 "+Rate(Hero.Win)+"    选取 "+Rate(Hero.Pick)+"    "+Sample(Hero.Count),new Rectangle(D(78),D(38),w,D(25)),Mint,13);
+        }
+        private static Color ContrastColor(HeroComparison comparison,int count)
+        {
+            if (count<1000) return Gold;
+            return comparison.Points>0?Mint:comparison.Points<0?Alert:Soft;
         }
         private void DrawDeck(Graphics g)
         {
@@ -449,10 +460,14 @@ namespace HexDesk
                 string suffix=Book.Variant(id);
                 Write(g,NameOf(id)+(suffix==""?"":" · "+suffix),new Rectangle(x+D(10),D(5),width-D(34),D(27)),tone,suffix==""?14:12,true);
                 Write(g,"×",new Rectangle(x+width-D(23),D(4),D(20),D(26)),Soft,18);
-                if (stat!=null)
+                if (stat!=null && stat.Count>0)
                 {
-                    Write(g,stat.Tier+"   "+Rate(stat.Win),new Rectangle(x+D(10),D(30),width-D(12),D(24)),Mint,16,true);
-                    Write(g,Sample(stat.Count),new Rectangle(x+D(10),D(53),width-D(14),D(18)),Soft,12);
+                    var comparison=HeroComparison.For(Hero,stat);
+                    Write(g,stat.Tier+" "+Rate(stat.Win),new Rectangle(x+D(9),D(29),D(76),D(23)),Ink.Text,stat.Win>=.9995?13:14,true);
+                    string count=stat.Count<1000?stat.Count+"场·少":stat.Count.ToString("N0")+"场";
+                    Write(g,count,new Rectangle(x+D(85),D(29),width-D(92),D(23)),stat.Count<1000?Gold:Soft,12,false,true);
+                    if(comparison!=null)
+                        Write(g,comparison.Short,new Rectangle(x+D(9),D(51),width-D(15),D(21)),ContrastColor(comparison,stat.Count),13);
                 }
                 else Write(g,"本轮暂无记录",new Rectangle(x+D(10),D(31),width-D(12),D(39)),Soft,13);
                 Fill(g,Selected,new Rectangle(x,D(75),width,D(31)));
@@ -507,9 +522,13 @@ namespace HexDesk
             Write(g,desc,new Rectangle(D(44),r.Y+D(30),end-D(53),D(23)),Soft,13);
             if (count>0)
             {
-                Write(g,Rate(win),new Rectangle(end,r.Y,D(66),r.Height),Mint,15,true);
-                Write(g,Rate(pick),new Rectangle(end+D(68),r.Y,D(68),r.Height),Ink.Text);
-                Write(g,Sample(count),new Rectangle(end+D(137),r.Y,D(126),r.Height),count<1000?Gold:Soft,13);
+                var comparison=category==0?HeroComparison.For(Hero,filtered[i]):null;
+                int y=r.Y+(comparison==null?0:D(4)), height=comparison==null?r.Height:D(25);
+                Write(g,Rate(win),new Rectangle(end,y,D(66),height),Mint,15,true);
+                Write(g,Rate(pick),new Rectangle(end+D(68),y,D(68),height),Ink.Text);
+                Write(g,Sample(count),new Rectangle(end+D(137),y,D(126),height),count<1000?Gold:Soft,13);
+                if(comparison!=null)
+                    Write(g,comparison.Detail,new Rectangle(end,r.Y+D(30),D(260),D(23)),ContrastColor(comparison,count),13);
             }
             else Write(g,"本轮暂无样本",new Rectangle(end,r.Y,D(245),r.Height),Soft,13);
             Write(g,action,new Rectangle(r.Width-D(76),r.Y,D(74),r.Height),Mint,13,true);

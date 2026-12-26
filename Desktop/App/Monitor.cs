@@ -420,7 +420,7 @@ namespace HexDesk
             else if (scene.Heroes.Count>0) reason="选人，识别 "+scene.Heroes.Count+" 位英雄";
             else reason="已选 "+scene.Owned.Count+" 张，未确认候选";
             lastRecognized.Text="上次命中    "+DateTime.Now.ToString("HH:mm:ss")+(manual?"  手动  ":"  自动  ")+reason;
-            Recent(manual,reason+"  ·  "+Floating());
+            Recent(manual,reason+"  ·  "+(scene.Heroes.Count>0 && overlay.Visible?"英雄胜率已显示":Floating()));
         }
 
         private void TogglePickKeys()
@@ -846,16 +846,13 @@ namespace HexDesk
             Scan(null,bounds,manual);
         }
         private string lastResult="";
-        private void MergeBench(ScanFrame frame,Scene scene)
+        private void DescribeDraft(ScanFrame frame,Scene scene)
         {
-            int[] bench=frame.Bench.Where(id=>Book.Heroes.Any(h=>h.Id==id)).Distinct().ToArray();
-            if (bench.Length>0 && scene.Cards.Count==0 && !scene.Shop)
-            {
-                scene.Heroes=bench.Union(scene.Heroes).ToList();
-                benchNote="备战席头像（请核对）  "+string.Join("、",bench.Select(id=>Book.Heroes.First(h=>h.Id==id).Name));
-                scene.Status=benchNote+"  ·  共 "+scene.Heroes.Count+" 位可见英雄";
-            }
-            else if (scene.Heroes.Count>0) benchNote="";
+            benchNote="";
+            if(scene.Heroes.Count==0 || scene.Shop || scene.Cards.Count!=0 || frame.Bench.Count==0) return;
+            var bench=frame.Bench.Intersect(scene.Heroes).ToArray();
+            if(bench.Length>0) benchNote="备战席头像（请核对）  "+string.Join("、",
+                bench.Select(id=>Book.Heroes.First(h=>h.Id==id).Name));
         }
         private async void Scan(string file,Rectangle requested,bool manual=false,int confirmSlot=-1)
         {
@@ -965,7 +962,7 @@ namespace HexDesk
                 }
                 if (!imported && !selected.Synthetic) tools.Observe(f);
                 if (version!=generation) return;
-                MergeBench(f,scene);
+                DescribeDraft(f,scene);
                 // Repeat observations are evidence even if the same cards need no UI reload.
                 if (!imported)
                 {
@@ -1053,6 +1050,7 @@ namespace HexDesk
                     (f.CardLayout==0 || f.CardLayout==scene.Cards.Count) &&
                     f.Width==requested.Width && f.Height==requested.Height;
                 if (!imported && usable && (!unknown || scene.Heroes.Count>0 || waitingIdentity) && show &&
+                    (scene.Heroes.Count==0 || (f.Width==requested.Width && f.Height==requested.Height)) &&
                     selected.Foreground(out currentBounds) && requested==currentBounds)
                 {
                     bool cards=scene.Cards.Count==3 || scene.Cards.Count==4;
@@ -1073,7 +1071,12 @@ namespace HexDesk
                     else
                     {
                         continuity.Clear();
-                        expires=overlay.Visible?now+(automatic?interval+1100:6000):0;
+                        if(scene.Heroes.Count>0 && automatic)
+                        {
+                            delay=750;
+                            expires=overlay.Visible?now+2100:0;
+                        }
+                        else expires=overlay.Visible?now+(automatic?interval+1100:6000):0;
                     }
                     ArmOffer(f,scene,currentBounds,start);
                 }
