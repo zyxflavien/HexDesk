@@ -528,11 +528,13 @@ namespace HexDesk
             }
             base.WndProc(ref m);
         }
-        private void HideOverlay()
+        private void HideOverlay(LogReason cause=LogReason.Changed)
         {
             ReleaseOffer();
             continuity.Clear();
-            if (expires!=0 || overlay.Visible) overlay.Clear();
+            bool wasVisible=overlay.Visible;
+            if (expires!=0 || wasVisible) overlay.Clear();
+            if(wasVisible)Note(LogEvent.Overlay,cause);
             expires=0;
         }
         private void CancelScan()
@@ -615,7 +617,7 @@ namespace HexDesk
             waiting=false;matchEnded=false;matchWindow=target.Handle;
             sources.Items.Clear();sources.Items.Add(target);sources.SelectedIndex=0;
             Counts();Register();
-            automatic=true;next=0;VerifyHud();
+            automatic=true;next=0;VerifyHud();Note(LogEvent.Handoff);
             StartRounds();
             if (hasData)
             {
@@ -634,11 +636,13 @@ namespace HexDesk
         {
             if (!CanRestore) return;
             CancelScan();var apply=previousMatch;previousMatch=null;
-            apply();next=0;
+            apply();next=0;Note(LogEvent.Restore);
             State("已恢复上局记录，请核对英雄、轮次、已选与已购。");
         }
         private void Stop(string reason,bool wait=false)
         {
+            if(target!=null || waiting) Note(wait?LogEvent.Waiting:LogEvent.Unbind,
+                wait?LogReason.Waiting:closing?LogReason.Closed:LogReason.Changed);
             waiting=wait;hudTrusted=false;nextHud=restoreGrace=0;
             previousMatch=null;
             previousHero=wait && query.Confirmed?query.Hero.Id:0;
@@ -751,7 +755,7 @@ namespace HexDesk
                 if(matchEnded || (matchWindow!=IntPtr.Zero && matchWindow!=selected.Handle)) query.ResetMatch();
                 matchWindow=selected.Handle;matchEnded=false;
             }
-            target=selected;
+            target=selected;Note(LogEvent.Bind);
             if (!selected.Synthetic)
             {
                 sources.Items.Add(selected);
@@ -790,11 +794,13 @@ namespace HexDesk
                 if (continuous && target.MatchClient) follower.Arm(target);
                 VerifyHud();StartRounds();
             }
+            Note(automatic?LogEvent.Automatic:LogEvent.Pause);
             State(automatic?"自动已开，保留候选。"+(pickEnabled?"快捷记卡已开，请核对后按 Ctrl + Shift + 数字。":"快捷记卡关，点「按轮补记」确认实际已选。"):"已暂停自动监测，候选保留，可按轮补记。");
         }
         private void Tick()
         {
             if (closing) return;
+            RefreshLog();
             long now=clock.ElapsedMilliseconds;
             if (target==null) { PollNext(now); return; }
             if (!target.Exists())
@@ -803,7 +809,7 @@ namespace HexDesk
                 {
                     // Await the worker's error classification before enabling
                     // handoff. Protection failures always override normal exit.
-                    pending=0;inFront=false;HideOverlay();
+                    pending=0;inFront=false;HideOverlay(LogReason.Closed);
                     return;
                 }
                 EndTarget();return;
@@ -816,9 +822,10 @@ namespace HexDesk
                 Recent(readingManual,"窗口移动或缩放，本次结果已丢弃");
                 InterruptRounds();
                 generation++; lastApplied=""; next=0;
-                HideOverlay();
+                Note(LogEvent.Moved);HideOverlay(LogReason.Moved);
             }
-            if (expires!=0 && (now>=expires || !front || bounds!=lastBounds)) HideOverlay();
+            if (expires!=0 && (now>=expires || !front || bounds!=lastBounds))
+                HideOverlay(!front?LogReason.Blur:bounds!=lastBounds?LogReason.Moved:LogReason.Expired);
             if (pending!=0 && now>pending)
             {
                 pending=0;
@@ -828,7 +835,7 @@ namespace HexDesk
             }
             if (inFront!=front)
             {
-                inFront=front;
+                inFront=front;Note(front?LogEvent.Focus:LogEvent.Blur);
                 if (!front)
                 {
                     HideOverlay();
@@ -862,6 +869,12 @@ namespace HexDesk
             bool requestSelf=!imported && inFront && NeedsSelf;
             int delay=interval;
             long start=clock.ElapsedMilliseconds;
+            int logTicket=log==null?0:log.Ticket;
+            var mode=imported?LogMode.Import:selected.Synthetic?LogMode.Practice:confirmSlot>=0?LogMode.Shortcut:
+                manual?LogMode.Manual:LogMode.Automatic;
+            ScanFrame accepted=null;
+            Scene observed=null;
+            LogReason outcome=LogReason.Cancelled;
             bool requestHud=!imported && HudArmed && start>=nextHud && (!CanRestore || start>=restoreGrace);
             if(requestHud) nextHud=start+1200;
             var claim=confirmSlot<0?null:offer;
@@ -926,6 +939,7 @@ namespace HexDesk
                 if (!imported && !selected.Exists())
                 {
                     string error=response==null?"":response.frame.Error;
+                    outcome=string.IsNullOrEmpty(error)?LogReason.Closed:FailedRead(error);
                     if (!string.IsNullOrEmpty(error) && error!="目标窗口已关闭或无效，请重新选择。" &&
                         ErrorPolicy.Classify(error)==CaptureFault.Stop) Stop("识别已停止并解绑。"+error);
                     else EndTarget();
@@ -933,8 +947,9 @@ namespace HexDesk
                 }
                 if (response==null || (!imported && (!selected.Foreground(out currentBounds) || requested!=currentBounds)))
                 {
+                    outcome=response!=null && currentBounds!=Rectangle.Empty?LogReason.Moved:LogReason.Blur;
                     InterruptRounds();
-                    HideOverlay();
+                    HideOverlay(outcome);
                     Recent(manual,"目标已移动或失焦，本帧已丢弃");
                     State("目标位置或前台状态已变化，本帧已丢弃。"); return;
                 }
@@ -944,6 +959,7 @@ namespace HexDesk
                 ShowMatches(f,imported?prefix:manual?"手动":"自动");
                 if (scene==null)
                 {
+                    outcome=FailedRead(f.Error);
                     lastResult=prefix+" · "+f.Error;
                     if (!imported && ErrorPolicy.Classify(f.Error)==CaptureFault.Stop)
                     {
@@ -962,6 +978,7 @@ namespace HexDesk
                 }
                 if (!imported && !selected.Synthetic) tools.Observe(f);
                 if (version!=generation) return;
+                accepted=f;observed=scene;outcome=LogReason.None;
                 DescribeDraft(f,scene);
                 // Repeat observations are evidence even if the same cards need no UI reload.
                 if (!imported)
@@ -1007,7 +1024,7 @@ namespace HexDesk
                     {
                         // Only the current partial result reaches the overlay. No
                         // missing column, shortcut, ownership, round or history mutation.
-                        lastBounds=currentBounds;
+                        lastBounds=currentBounds;observed=pair;
                         if(unknown) overlay.AwaitHero(currentBounds,pair,autoSelf?heroHits:-1);
                         else
                         {
@@ -1090,6 +1107,7 @@ namespace HexDesk
             }
             catch(Exception ex)
             {
+                outcome=LogReason.Fault;accepted=null;observed=null;
                 if (!closing && version==generation) Stop("识别已停止。"+ex.Message);
             }
             finally
@@ -1105,6 +1123,12 @@ namespace HexDesk
                             delay=Math.Min(delay,CardContinuity.PollMs);
                     }
                     next=clock.ElapsedMilliseconds+delay;
+                }
+                if(!closing && logTicket!=0)
+                {
+                    try { LogScan(logTicket,mode,accepted,observed,outcome,requested,start,
+                        automatic && version==generation?delay:0); }
+                    catch(Exception) { Note(LogEvent.Scan,LogReason.Fault); }
                 }
             }
         }

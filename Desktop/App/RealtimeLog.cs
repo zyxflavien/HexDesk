@@ -1,0 +1,447 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Linq;
+using System.Drawing;
+using System.Windows.Forms;
+using static HexDesk.Ink;
+using System.Web.Script.Serialization;
+
+namespace HexDesk
+{
+    internal enum LogState { Checking, Off, Starting, On, Stopping, WriteFailed, SettingFailed }
+    internal enum LogEvent { Enabled, Resumed, Bind, Unbind, Automatic, Pause, Focus, Blur, Moved,
+        Waiting, Handoff, Restore, Reset, Overlay, Context, Scan, Exit }
+    internal enum LogReason { None, Manual, Changed, Expired, Hidden, Unconfirmed, Layout, Size, Moved, Blur,
+        Waiting, Closed, Cancelled, Unreadable, NoOffer, Conflict, Unsupported, Timeout, Drop, Retry, Stop, Fault,
+        Full, Partial, DealChanged, Draft, Shop, Owned }
+    internal enum LogMode { None, Automatic, Manual, Shortcut, Practice, Import }
+    internal enum LogLayer { Hidden, Cards, Names, Partial, Check, Draft, Shop }
+    internal enum LogIdentity { Pending, Portrait, Manual }
+
+    // Only numeric values and closed enums can cross the queue. No captured
+    // object, window identity, file name, exception or caller-supplied string.
+    internal sealed class LogEntry
+    {
+        internal readonly DateTime Utc=DateTime.UtcNow;
+        internal LogEvent Event;
+        internal LogReason Result,Reason;
+        internal LogMode Mode;
+        internal LogLayer Layer;
+        internal LogIdentity Identity;
+        internal HudRead Portrait;
+        internal int Hero,Candidate,Round,Width,Height,Layout,Hits,Changed,NextMs;
+        internal long ElapsedMs;
+        internal bool Visible,Approximate,AutoRound,Independent,EnabledOverlay;
+        internal int[] Cards,Slots,Heroes,Bench,Choices,Held,Items;
+        internal double[] Scores,Margins;
+        internal double Score,Margin;
+        internal Dictionary<string,object> Fields(long lost)
+        {
+            var fields=new Dictionary<string,object> {
+                {"utc",Utc.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture)},
+                {"event", Event.ToString()}, {"schema",1}
+            };
+            if(lost!=0)fields["dropped"]=lost;
+            if(Reason!=LogReason.None)fields["reason"]=Reason.ToString();
+            if(Event==LogEvent.Enabled || Event==LogEvent.Resumed || Event==LogEvent.Exit) return fields;
+            fields["hero"]=Hero;
+            fields["identity"]=Identity.ToString();
+            fields["round"]=Round;
+            fields["autoRound"]=AutoRound;
+            fields["visible"]=Visible;
+            fields["overlayOn"]=EnabledOverlay;
+            if(Event!=LogEvent.Scan) return fields;
+            fields["mode"]=Mode.ToString();
+            fields["result"]=Result.ToString();
+            fields["layer"]=Layer.ToString();
+            fields["ms"]=ElapsedMs;
+            fields["nextMs"]=NextMs;
+            fields["width"]=Width;
+            fields["height"]=Height;
+            fields["layout"]=Layout;
+            fields["portrait"]=Portrait.ToString();
+            if(Portrait!=HudRead.Skipped)
+            {
+                fields["hits"]=Hits;
+                if(Candidate>0)fields["candidateHero"]=Candidate;
+                if(Portrait==HudRead.Hit || Score>0)
+                {
+                    fields["heroScore"]=Score;
+                    fields["heroMargin"]=Margin;
+                }
+            }
+            if(Changed!=0)fields["changedMask"]=Changed;
+            if(Independent)fields["independent"]=true;
+            if(Approximate)fields["approximate"]=true;
+            if(Cards!=null)fields["cards"]=Cards;
+            if(Slots!=null)fields["slots"]=Slots;
+            if(Heroes!=null)fields["heroes"]=Heroes;
+            if(Bench!=null)fields["bench"]=Bench;
+            if(Choices!=null)fields["choices"]=Choices;
+            if(Held!=null)fields["held"]=Held;
+            if(Items!=null)fields["items"]=Items;
+            if(Scores!=null)fields["scores"]=Scores;
+            if(Margins!=null)fields["margins"]=Margins;
+            return fields;
+        }
+    }
+
+    internal sealed class RealtimeLog : IDisposable
+    {
+        internal const int Limit=5*1024*1024, Capacity=256, Files=5;
+        private const string Marker="HexDesk-Log-1";
+        private static readonly UTF8Encoding Utf8=new UTF8Encoding(false);
+        private readonly object gate=new object();
+        private readonly Queue<LogEntry> queue=new Queue<LogEntry>();
+        private readonly Thread worker;
+        private readonly string root,preference;
+        internal readonly string DirectoryPath;
+        private bool closing;
+        private long lost,totalLost;
+        private int epoch;
+        private volatile LogState state=LogState.Checking;
+        internal LogState State => state;
+        internal long Dropped => Interlocked.Read(ref totalLost);
+        internal int Ticket { get { lock(gate) return !closing && state==LogState.On?epoch:0; } }
+        internal RealtimeLog(string settingsRoot)
+        {
+            if(string.IsNullOrEmpty(settingsRoot) || !Path.IsPathRooted(settingsRoot))
+                throw new ArgumentException("Local settings directory unavailable.");
+            root=Path.GetFullPath(settingsRoot);
+            if(root.StartsWith(@"\\",StringComparison.Ordinal))throw new IOException();
+            preference=Path.Combine(root,"RealtimeLog.enabled");
+            DirectoryPath=Path.Combine(root,"Logs");
+            worker=new Thread(Run){IsBackground=true,Name="HexDesk local log",Priority=ThreadPriority.BelowNormal};
+            worker.Start();
+        }
+        internal void SetEnabled(bool value)
+        {
+            lock(gate)
+            {
+                if(closing || (value?state!=LogState.Off:
+                    state!=LogState.On && state!=LogState.WriteFailed && state!=LogState.SettingFailed)) return;
+                state=value?LogState.Starting:LogState.Stopping;
+                epoch++;
+                queue.Clear();lost=0;
+                Monitor.Pulse(gate);
+            }
+        }
+        internal void Post(int ticket,LogEntry item)
+        {
+            lock(gate)
+            {
+                if(ticket==0 || ticket!=epoch || state!=LogState.On || closing || item==null) return;
+                if(queue.Count>=Capacity) {queue.Dequeue();lost++;Interlocked.Increment(ref totalLost);}
+                queue.Enqueue(item);
+                Monitor.Pulse(gate);
+            }
+        }
+        private static bool Exists(string path,bool directory)
+        {
+            FileAttributes attr;
+            try {attr=File.GetAttributes(path);}
+            catch(FileNotFoundException){return false;}
+            catch(DirectoryNotFoundException){return false;}
+            if((attr&FileAttributes.ReparsePoint)!=0 || ((attr&FileAttributes.Directory)!=0)!=directory)
+                throw new IOException();
+            return true;
+        }
+        private bool ReadSetting()
+        {
+            if(!Exists(root,true) || !Exists(preference,false)) return false;
+            using(var f=new FileStream(preference,FileMode.Open,FileAccess.Read,FileShare.Read))
+            {
+                if(f.Length!=Marker.Length) throw new InvalidDataException();
+                foreach(char ch in Marker)if(f.ReadByte()!=ch)throw new InvalidDataException();
+            }
+            return true;
+        }
+        private void SaveSetting(bool on)
+        {
+            if(!on)
+            {
+                if(Exists(root,true) && Exists(preference,false)) File.Delete(preference);
+                return;
+            }
+            if(!Exists(root,true)) Directory.CreateDirectory(root);
+            if(ReadSetting())return;
+            string temp=Path.Combine(root,Path.GetRandomFileName());
+            bool created=false;
+            try
+            {
+                using(var f=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                {
+                    created=true;
+                    var bytes=Utf8.GetBytes(Marker);
+                    f.Write(bytes,0,bytes.Length);
+                    f.Flush(true);
+                }
+                File.Move(temp,preference);
+                created=false;
+            }
+            finally {if(created)File.Delete(temp);}
+        }
+        private string Part(int i) => Path.Combine(DirectoryPath,i==0?"live.jsonl":"live."+i+".jsonl");
+        private void Rotate()
+        {
+            for(int i=Files-1;i>=1;i--)
+            {
+                string dest=Part(i),src=Part(i-1);
+                if(!Exists(src,false))continue;
+                if(Exists(dest,false)) File.Delete(dest);
+                File.Move(src,dest);
+            }
+        }
+        private void Append(LogEntry item,long dropped)
+        {
+            byte[] line=Utf8.GetBytes(new JavaScriptSerializer().Serialize(item.Fields(dropped))+"\n");
+            if(line.Length>Limit)throw new InvalidDataException();
+            if(!Exists(DirectoryPath,true))Directory.CreateDirectory(DirectoryPath);
+            string file=Part(0);
+            if(Exists(file,false))
+            {
+                bool full;
+                using(var current=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                {
+                    full=current.Length+line.Length>Limit;
+                    // Isolate an interrupted tail from the next parseable file.
+                    if(!full && current.Length>0)
+                    {
+                        current.Seek(-1,SeekOrigin.End);
+                        full=current.ReadByte()!=10;
+                    }
+                }
+                if(full)Rotate();
+            }
+            using(var f=new FileStream(file,FileMode.Append,FileAccess.Write,FileShare.Read|FileShare.Delete))
+                f.Write(line,0,line.Length);
+        }
+        private void Run()
+        {
+            while(true)
+            {
+                LogState step;
+                LogEntry item=null;
+                long skipped=0;
+                lock(gate)
+                {
+                    while(!closing && queue.Count==0 && (state==LogState.On || state==LogState.Off ||
+                          state==LogState.WriteFailed || state==LogState.SettingFailed)) Monitor.Wait(gate);
+                    step=state;
+                    if(closing && step!=LogState.Starting && step!=LogState.Stopping && queue.Count==0) return;
+                    if(step==LogState.On && queue.Count>0) {item=queue.Dequeue();skipped=lost;lost=0;}
+                }
+                bool writing=false;
+                try
+                {
+                    if(step==LogState.Stopping)
+                    {
+                        SaveSetting(false);
+                        state=LogState.Off;
+                    }
+                    else if(step==LogState.Checking || step==LogState.Starting)
+                    {
+                        if(step==LogState.Starting) SaveSetting(true);
+                        if(!ReadSetting()){state=LogState.Off;continue;}
+                        writing=true;
+                        Append(new LogEntry{Event=step==LogState.Starting?LogEvent.Enabled:LogEvent.Resumed},0);
+                        lock(gate){epoch++;state=LogState.On;}
+                    }
+                    else if(item!=null)
+                    {
+                        writing=true;
+                        if(!ReadSetting())
+                        {
+                            lock(gate) {if(state==LogState.On){queue.Clear();state=LogState.Off;}}
+                            continue;
+                        }
+                        if(state==LogState.On)Append(item,skipped);
+                    }
+                }
+                catch(Exception)
+                {
+                    lock(gate)
+                    {
+                        if(step!=state) continue;
+                        state=writing?LogState.WriteFailed:LogState.SettingFailed;
+                        queue.Clear();epoch++;
+                    }
+                }
+            }
+        }
+        public void Dispose()
+        {
+            lock(gate)
+            {
+                if(closing)return;
+                closing=true;
+                Monitor.Pulse(gate);
+            }
+            // Never hang application shutdown on an unresponsive disk.
+            worker.Join(900);
+        }
+    }
+
+    internal sealed partial class Desk
+    {
+        private RealtimeLog log;
+        private readonly Button logSwitch,logOpen;
+        private readonly Label logStatus;
+        private LogState? lastLogState;
+        private long lastDropped;
+        private int[] loggedOffer;
+        private int loggedRound,loggedTicket;
+        private long loggedTime;
+
+        internal void AttachLog(string settingsRoot)
+        {
+            if(log!=null)return;
+            try {log=new RealtimeLog(settingsRoot);}
+            catch(Exception) {logSwitch.Enabled=logOpen.Enabled=false;logStatus.Text="日志目录不可用";return;}
+            RefreshLog();
+        }
+        private void ToggleLog()
+        {
+            if(log==null)return;
+            log.SetEnabled(log.State==LogState.Off);
+            RefreshLog();
+        }
+        private void RefreshLog()
+        {
+            if(log==null)return;
+            LogState mode=log.State;
+            long dropped=log.Dropped;
+            if(lastLogState==mode && dropped==lastDropped)return;
+            bool first=!lastLogState.HasValue || lastLogState==LogState.Checking;
+            lastLogState=mode;lastDropped=dropped;
+            bool on=mode==LogState.On, fault=mode==LogState.SettingFailed || mode==LogState.WriteFailed;
+            logSwitch.Enabled=on || mode==LogState.Off || fault;
+            Mark(logSwitch,on);
+            logSwitch.Text="实时日志 · "+(on?"开":mode==LogState.Off?"关":fault?"异常":mode==LogState.Stopping?"关闭中":
+                mode==LogState.Starting?"开启中":"检查中");
+            if(fault)logSwitch.ForeColor=Gold;
+            logStatus.ForeColor=fault || (on && dropped>0)?Gold:on?Mint:Soft;
+            logStatus.Text=fault?(mode==LogState.WriteFailed?"写入失败 · 点异常关":"设置异常 · 点异常关"):
+                on?(dropped>0?"已丢弃 "+dropped+" 条":"本机日志 · 跨局"):"计数解绑清空";
+            if(fault) Say("日志已停写。无法确认关闭设置已保存，请检查目录权限或空间，点「实时日志」重试关闭。");
+            else if(on) Say("实时日志已开，跨局和重启有效。仅本机保留结构化记录，不保存画面或文字原文。");
+            else if(!first && mode==LogState.Off) Say("实时日志已关。已写入的记录仍保留在本机。");
+        }
+        private void OpenLogDirectory()
+        {
+            if(log==null)return;
+            try
+            {
+                string path=log.DirectoryPath;
+                if(!Directory.Exists(path)){Say("暂无日志目录。开启实时日志后会自动创建。");return;}
+                if(((File.GetAttributes(path)|File.GetAttributes(Path.GetDirectoryName(path)))&
+                    FileAttributes.ReparsePoint)!=0) throw new IOException();
+                using(var p=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path){UseShellExecute=true})) {}
+            }
+            catch(Exception){Say("无法打开本机日志目录，请检查权限。");}
+        }
+        private LogEntry LogContext(LogEvent kind,LogReason reason)
+        {
+            return new LogEntry { Event=kind,Reason=reason,Hero=query.Confirmed?query.Hero.Id:0,
+                Identity=!query.Confirmed?LogIdentity.Pending:query.Origin==HeroOrigin.Portrait?LogIdentity.Portrait:LogIdentity.Manual,
+                Round=query.Round,AutoRound=Tracking,EnabledOverlay=show,Visible=overlay.Visible };
+        }
+        private void Note(LogEvent kind,LogReason reason=LogReason.None)
+        {
+            if(kind==LogEvent.Unbind || kind==LogEvent.Reset || kind==LogEvent.Blur || kind==LogEvent.Pause ||
+                kind==LogEvent.Handoff || kind==LogEvent.Context || kind==LogEvent.Waiting) loggedOffer=null;
+            int ticket=log==null?0:log.Ticket;
+            if(ticket!=0)log.Post(ticket,LogContext(kind,reason));
+        }
+        private static double Unit(double value)
+        {
+            return value>=0 && value<=1?Math.Round(value,4):0;
+        }
+        private static LogReason FailedRead(string error)
+        {
+            if((error??"").Contains("超时"))return LogReason.Timeout;
+            switch(ErrorPolicy.Classify(error))
+            {
+                case CaptureFault.Drop:return LogReason.Drop;
+                case CaptureFault.Retry:return LogReason.Retry;
+                default:return LogReason.Stop;
+            }
+        }
+        private void LogScan(int ticket,LogMode mode,ScanFrame f,Scene result,LogReason outcome,
+            Rectangle requested,long start,int nextDelay)
+        {
+            if(ticket==0 || log==null || log.Ticket!=ticket)return;
+            long now=clock.ElapsedMilliseconds;
+            var e=LogContext(LogEvent.Scan,LogReason.None);
+            e.Mode=mode;e.Result=outcome;e.ElapsedMs=Math.Max(0,now-start);e.NextMs=nextDelay;
+            e.Width=requested.Width;e.Height=requested.Height;
+            if(f!=null && result!=null)
+            {
+                e.Width=f.Width;e.Height=f.Height;e.Layout=f.CardLayout;
+                e.Portrait=f.SelfRead;
+                e.Candidate=f.SelfRead==HudRead.Hit && Book.Heroes.Any(h=>h.Id==f.SelfHero)?f.SelfHero:0;
+                e.Hits=e.Candidate!=0 && e.Identity==LogIdentity.Portrait && e.Hero==e.Candidate?3:heroHits;
+                e.Score=Unit(f.SelfScore);e.Margin=Unit(f.SelfMargin);
+                e.Scores=CardFusion.Metrics(f,false)?.Take(4).Select(Unit).ToArray();
+                e.Margins=CardFusion.Metrics(f,true)?.Take(4).Select(Unit).ToArray();
+                e.Approximate=result.Status.Contains("近似");
+                if(result.Cards.Count>0)
+                {
+                    bool partial=result.Partial!=null;
+                    e.Independent=partial && result.Partial.Independent;
+                    e.Result=partial?LogReason.Partial:LogReason.Full;
+                    var row=result.Cards.Take(4).OrderBy(c=>c.X).ToArray();
+                    e.Cards=row.Select(c=>c.Id).ToArray();
+                    e.Slots=row.Select(c=>(int)(Unit(c.X)*1000)).ToArray();
+                    if(e.Layout==0)e.Layout=partial?result.Partial.Columns:row.Length;
+                    if(!partial && !e.Approximate && mode!=LogMode.Import && mode!=LogMode.Practice)
+                    {
+                        if(ticket==loggedTicket && loggedOffer!=null && loggedRound==e.Round &&
+                            now-loggedTime<15000 && loggedOffer.Length==row.Length)
+                        {
+                            for(int i=0;i<row.Length;i++) if(e.Cards[i]!=loggedOffer[i])e.Changed|=1<<i;
+                            if(e.Changed!=0)e.Result=LogReason.DealChanged;
+                        }
+                        loggedOffer=e.Cards;loggedRound=e.Round;loggedTime=now;loggedTicket=ticket;
+                    }
+                    if(e.Visible)e.Layer=!query.Confirmed && mode!=LogMode.Practice?LogLayer.Names:
+                        partial?LogLayer.Partial:LogLayer.Cards;
+                }
+                else if(result.Heroes.Count>0)
+                {
+                    e.Result=LogReason.Draft;loggedOffer=null;
+                    e.Heroes=result.Heroes.Take(24).ToArray();
+                    e.Bench=result.BenchSlots.ToArray();
+                    e.Choices=result.Choices.Select(a=>a.Id).Take(3).ToArray();
+                    if(e.Visible)e.Layer=LogLayer.Draft;
+                }
+                else if(result.Shop)
+                {
+                    e.Result=LogReason.Shop;loggedOffer=null;
+                    if(e.Visible)e.Layer=LogLayer.Shop;
+                }
+                else if(result.Owned.Count!=0)e.Result=LogReason.Owned;
+                else if(e.Visible)e.Layer=LogLayer.Check;
+                if(e.Result==LogReason.None)
+                    e.Result=result.Status.Contains("冲突")?LogReason.Conflict:
+                        result.Status.Contains("选人")?LogReason.Unconfirmed:
+                        result.Status.Contains("异常")?LogReason.Fault:
+                        e.Layout==3 || e.Layout==4 || e.Scores!=null || (f.CardText.Count>0 && f.IconScores.Count>0)?
+                            LogReason.Unreadable:LogReason.NoOffer;
+                if(!e.Visible)
+                    e.Reason=mode==LogMode.Import?LogReason.Unsupported:!show?LogReason.Hidden:
+                        e.Width!=requested.Width || e.Height!=requested.Height?LogReason.Size:
+                        e.Result==LogReason.Shop && !query.Confirmed?LogReason.Unconfirmed:
+                        e.Cards!=null || e.Result==LogReason.Draft || e.Result==LogReason.Shop?LogReason.Layout:e.Result;
+                e.Held=query.Owned.Take(6).ToArray();
+                e.Items=bought.Take(6).ToArray();
+            }
+            else e.Reason=outcome;
+            log.Post(ticket,e);
+        }
+    }
+}

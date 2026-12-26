@@ -47,7 +47,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  1.1.6    /    海克斯大乱斗";
+            Text="海斗助手  1.1.7    /    海克斯大乱斗";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -91,6 +91,7 @@ namespace HexDesk
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
             query.MatchReset+=()=>{
+                Note(LogEvent.Reset);
                 bought.Clear();mutedGear.Clear();BreakHud();hudNote="";restoreGrace=0;
                 focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
                 portraitScans=0;portraitNote="";
@@ -98,7 +99,7 @@ namespace HexDesk
                 ResetRounds();
             };
             query.Changed+=()=> {
-                if (!updatingFromScan) CancelScan();
+                if (!updatingFromScan) { CancelScan();Note(LogEvent.Context,LogReason.Manual); }
                 UpdateContext();
                 if (page>=0) { RefreshPlan(); SyncPanels(); }
                 Say(ShortContext());
@@ -110,7 +111,9 @@ namespace HexDesk
             Put(Caption(box,"单窗口识别",Ink.Text,21,true),22,5,156,40);
             contextLabel=Caption(box,"",Gold,14,true);
             contextLabel.TextAlign=ContentAlignment.MiddleRight;
-            Put(contextLabel,180,7,650,36);
+            Put(contextLabel,168,7,370,36);
+            Put(logSwitch=Btn(box,"实时日志 · 关",ToggleLog),548,7,145,34);
+            Put(logOpen=Btn(box,"打开日志目录",OpenLogDirectory),701,7,129,34);
             Put(selfSwitch=Btn(box,"自动认英雄",ToggleSelf),24,45,146,32);
             Put(Btn(box,"手选或纠正",CorrectSelf),178,45,118,32);
             Put(retrySelf=Btn(box,"重新识别",RetrySelf),304,45,103,32);
@@ -159,7 +162,7 @@ namespace HexDesk
             Put(diagnostics,24,314,806,123);
             Put(Caption(diagnostics,"本次绑定",Ink.Text,15,true),14,4,125,28);
             Put(lastRecognized=Caption(diagnostics,"",Ink.Text,13),126,4,382,28);
-            Put(Caption(diagnostics,"仅本机 · 解绑清空",Soft,13),510,4,140,28);
+            Put(logStatus=Caption(diagnostics,"计数解绑清空",Soft,13),510,4,140,28);
             Put(matchButton=Btn(diagnostics,"查看匹配度",ToggleMatches),650,4,142,28);
             Put(countLabel=Caption(diagnostics,"",Soft,13),14,32,776,26);
             Put(recentManual=Caption(diagnostics,"",Gold,14),14,59,776,28);
@@ -208,7 +211,8 @@ namespace HexDesk
         private void ToggleOverlay()
         {
             show=!show;
-            if (!show) HideOverlay();
+            if (!show) HideOverlay(LogReason.Hidden);
+            else Note(LogEvent.Overlay,LogReason.Manual);
             showOverlay.Text="浮窗  ·  "+(show?"开":"关");
             State(show?"浮窗已开启，下一次可靠识别后显示。":"浮窗已关闭，监测模式保持不变。");
         }
@@ -505,7 +509,11 @@ namespace HexDesk
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { timer.Dispose(); overlay.Dispose(); follower.Clear(); }
+            if (disposing)
+            {
+                if(log!=null) { Note(LogEvent.Exit);log.Dispose();log=null; }
+                timer.Dispose();overlay.Dispose();follower.Clear();
+            }
             base.Dispose(disposing);
             if (disposing && planData!=null) planData.Dispose();
         }

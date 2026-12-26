@@ -11,7 +11,17 @@ namespace HexDesk
     // No pixels, identities or observations from previous frames enter the scorer.
     internal static class CardFusion
     {
-        private sealed class Brief { internal string Text = ""; }
+        private sealed class Brief
+        {
+            internal string Text = "";
+            internal double[] Matches,Margins;
+        }
+        internal static double[] Metrics(ScanFrame frame,bool margins)
+        {
+            Brief report;
+            if(frame==null || !Reports.TryGetValue(frame,out report))return null;
+            return margins?report.Margins:report.Matches;
+        }
         private static readonly ConditionalWeakTable<ScanFrame, Brief> Reports =
             new ConditionalWeakTable<ScanFrame, Brief>();
 
@@ -327,6 +337,7 @@ namespace HexDesk
             if (frame == null) return;
             var brief = Reports.GetValue(frame, ignored => new Brief());
             brief.Text = "";
+            brief.Matches=brief.Margins=null;
             if (scene == null || frame.Lines == null || frame.Lines.Count > 1024 ||
                 (frame.CardText != null && frame.CardText.Count > 256) || !string.IsNullOrEmpty(frame.Error) ||
                 frame.Width < 320 || frame.Width > 32768 || frame.Height < 180 || frame.Height > 32768 ||
@@ -375,6 +386,8 @@ namespace HexDesk
                 if (uncertain > 1)
                     foreach (var r in results)
                         if (!r.Exact) r.Accept &= frame.CardLayout == n && r.Strong;
+                brief.Matches=results.Select(r=>r.Match).ToArray();
+                brief.Margins=results.Select(r=>r.Margin).ToArray();
                 brief.Text = "匹配度 · " + string.Join(" / ", results.Select((s,i) => Describe(s,i)));
                 bool existing = scene.Cards.Count == n;
                 if (existing)

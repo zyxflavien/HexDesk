@@ -13,6 +13,9 @@ __pycache__/
 *.pyc
 *.log
 *.jsonl
+*.jsonl.*
+**/Logs/
+RealtimeLog.enabled
 *.tsv
 *.csv
 *.pfx

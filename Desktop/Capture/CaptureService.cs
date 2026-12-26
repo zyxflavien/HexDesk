@@ -246,6 +246,9 @@ namespace HexDesk
                 if (!allowSelf(frame)) return;
                 float score,margin;
                 int id=OwnPortrait.Match(pixels,width,height,stride,out score,out margin);
+                // Keep bounded numeric evidence for rejected matches as well.
+                if(score>=0 && score<=1) frame.SelfScore=score;
+                if(margin>=0 && margin<=1) frame.SelfMargin=margin;
                 if (id<=0 || !(score>=.87f && score<=1 && margin>=.055f && margin<=1))
                 {
                     frame.SelfRead=score>0 && score<.87f ? HudRead.LowScore :
@@ -254,8 +257,6 @@ namespace HexDesk
                 }
                 frame.SelfRead=HudRead.Hit;
                 frame.SelfHero=id;
-                frame.SelfScore=score;
-                frame.SelfMargin=margin;
             }
             catch (Exception) { frame.SelfHero=0;frame.SelfRead=HudRead.Unavailable; }
         }
