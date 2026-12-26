@@ -566,6 +566,26 @@ namespace HexDesk
             "我的强化符文", "结算", "再来一局", "游戏结束"
         };
 
+        // A short-lived refresh hint is meaningful only on a continuing offer.
+        // The caller separately verifies the same foreground client and bounds.
+        internal static bool SafeRefresh(ScanFrame frame)
+        {
+            if (frame==null || !string.IsNullOrEmpty(frame.Error) || frame.Bench.Count!=0 ||
+                frame.Lines==null || frame.Lines.Count>1024 || frame.CardText==null || frame.CardText.Count>256) return false;
+            foreach (var line in frame.Lines.Concat(frame.CardText))
+            {
+                if (line==null || line.Text==null || line.Text.Length>256 || line.X<0 || line.Y<0 ||
+                    line.Width<=0 || line.Height<=0 || line.Width>frame.Width-line.X || line.Height>frame.Height-line.Y) return false;
+                string text=Key(line.Text);
+                if (text=="胜利" || text=="失败" || text=="继续" || text=="退出游戏" ||
+                    text.Contains("接受对局") || text.Contains("寻找对局") || text.Contains("计分板") ||
+                    text.Contains("记分板") || text.Contains("组队大厅") || text.Contains("开始游戏") ||
+                    text.Contains("模拟卡面") || text.Contains("进入队列") || text.Contains("房间设置") ||
+                    text.Contains("准备就绪") || text.Contains("对战面板") || PartialConflicts.Any(text.Contains)) return false;
+            }
+            return true;
+        }
+
         public static Scene PartialCards(ScanFrame current, Scene previous)
         {
             if (previous == null || previous.Partial != null || previous.Shop || previous.Cards == null ||

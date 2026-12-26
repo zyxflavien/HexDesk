@@ -1,43 +1,37 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
-using System.Text;
 
 namespace HexDesk
 {
-    // One missed observation may shorten, but never extend, the lifetime of a
-    // confirmed automatic card overlay. No image or OCR text is kept here.
+    // Geometry is short lived. No result or score may be repainted on a miss.
     internal sealed class CardContinuity
     {
-        internal const int PollMs=550, RetryMs=180, LifeMs=3000, BridgeMs=1100, DisplayMs=4500;
+        internal const int PollMs=550, RetryMs=180, LifeMs=3000, DisplayMs=4500;
         private WindowTarget owner;
         private Rectangle area;
         private long deadline,fullUntil,pairUntil;
         private int layout;
         private int[] pairSlots;
-        private bool bridged,partialShown;
+        private bool geometryOnly,noticeAllowed;
+        private int misses;
         private SeenCard[] cards;
-        private readonly HashSet<string> labels=new HashSet<string>(Book.Augments.Select(a=>Key(a.Name)));
-
-        private static string Key(string value)
-        {
-            return new string((value??"").Normalize(NormalizationForm.FormKC).Where(c=>char.IsLetterOrDigit(c)||c=='!').ToArray());
-        }
         internal void Clear()
         {
             owner=null; cards=null; pairSlots=null; layout=0;
-            deadline=fullUntil=pairUntil=0; bridged=partialShown=false;
+            deadline=fullUntil=pairUntil=0; geometryOnly=noticeAllowed=false; misses=0;
         }
         internal long Confirm(WindowTarget source,Rectangle bounds,ScanFrame frame,Scene scene,long now)
         {
             Clear();
             owner=source; area=bounds; layout=scene.Cards.Count;
-            bool exact=!source.Synthetic && scene.Partial==null && layout==3 &&
+            bool safe=!source.Synthetic && !scene.PracticeSurface && scene.Partial==null && (layout==3 || layout==4) &&
                 scene.Owned.Count==0 && !scene.Shop && scene.Heroes.Count==0 && frame.Bench.Count==0 &&
-                !scene.Status.Contains("近似") && !scene.Status.Contains("演示") &&
+                !scene.Status.Contains("冲突") && !scene.Status.Contains("演示") &&
                 frame.Width==bounds.Width && frame.Height==bounds.Height;
-            cards=exact?scene.Cards.Select(Clone).ToArray():null;
+            geometryOnly=scene.Status.Contains("近似");
+            noticeAllowed=safe && source.MatchClient && frame.CardLayout==layout;
+            cards=safe && layout==3 && (!geometryOnly || noticeAllowed)?scene.Cards.Select(Clone).ToArray():null;
             fullUntil=now+LifeMs;
             return deadline=now+DisplayMs;
         }
@@ -46,6 +40,12 @@ namespace HexDesk
             return new SeenCard {Id=c.Id,X=c.X,Y=c.Y,Label=c.Label,TitleCenter=c.TitleCenter};
         }
         internal Scene Anchor(WindowTarget source,Rectangle bounds,long now)
+        {
+            return geometryOnly?null:PairReference(source,bounds,now);
+        }
+        // A previous approximate read is only positional context. Both titles
+        // must now be exact matches at the original locations in a real layout.
+        internal Scene PairReference(WindowTarget source,Rectangle bounds,long now)
         {
             if (owner==null || owner!=source || bounds!=area || now>=Math.Max(fullUntil,pairUntil) || cards==null) return null;
             return new Scene { Cards=cards.Select(Clone).ToList() };
@@ -62,12 +62,12 @@ namespace HexDesk
             foreach (var hit in pair.Cards)
             {
                 int slot=Array.FindIndex(cards,c=>Math.Abs(c.X-hit.X)<=.0181f);
-                if (slot<0 || slots[slot]!=0) return false;
+                if (slot<0 || slots[slot]!=0 || (geometryOnly && (f.CardLayout!=3 || cards[slot].Id!=hit.Id))) return false;
                 slots[slot]=hit.Id;
             }
             if (now>=fullUntil && (f.CardLayout!=3 || pairSlots==null || !pairSlots.SequenceEqual(slots))) return false;
             pairSlots=slots;
-            partialShown=true;
+            misses=0;
             pairUntil=f.CardLayout==3?now+LifeMs:fullUntil;
             expiry=deadline=pairUntil;
             return true;
@@ -77,32 +77,18 @@ namespace HexDesk
             return scene!=null && scene.Cards.Count==0 && scene.Owned.Count==0 && scene.Heroes.Count==0 && !scene.Shop &&
                 (scene.Status=="画面中未识别到文字" || scene.Status=="未确认场景，请手动核对");
         }
-        internal bool CanRetry(WindowTarget source,Rectangle bounds,bool front,long now)
+        internal bool Current(WindowTarget source,Rectangle bounds,long now)
         {
-            return owner!=null && owner==source && front && area==bounds && !bridged && now<deadline;
+            return owner!=null && owner==source && area==bounds && now<deadline;
         }
-
-        // An incomplete reroll can still contain a recognizable new title.
-        // Never paint a guessed replacement. Drop the previous overlay immediately.
-        private bool Changed(ScanFrame f)
+        internal bool Rechecking(WindowTarget source,Rectangle bounds,ScanFrame f,Scene scene,long now,out int delay)
         {
-            if (f.Width!=area.Width || f.Height!=area.Height || f.Lines==null) return true;
-            foreach (var line in f.Lines)
-            {
-                if (line==null) return true;
-                string token=Key(line.Text);
-                if (token=="胜利" || token=="失败" || token=="购买" || token=="对局结算" ||
-                    token=="再来一局" || token=="接受对局" || token=="商店" || token.Contains("重新抽取")) return true;
-                if (labels.Contains(token)) return true;
-            }
-            return false;
-        }
-        internal bool Bridge(WindowTarget source,Rectangle bounds,bool front,ScanFrame frame,Scene scene,long now,ref long expiry)
-        {
-            if (partialShown || !CanRetry(source,bounds,front,now) || expiry<=now) return false;
-            if (frame.CardLayout!=layout || !Ambiguous(scene) || Changed(frame)) return false;
-            bridged=true;
-            expiry=Math.Min(Math.Min(deadline,expiry),now+BridgeMs);
+            delay=RetryMs;
+            if (!Current(source,bounds,now) || !noticeAllowed || f.CardLayout!=layout ||
+                f.Width!=bounds.Width || f.Height!=bounds.Height || !Ambiguous(scene) ||
+                !VisionService.SafeRefresh(f)) return false;
+            // Do not renew deadline from layout alone, even for identical frames.
+            if (++misses>3) delay=PollMs;
             return true;
         }
     }

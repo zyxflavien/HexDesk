@@ -12,6 +12,7 @@ namespace HexDesk
         internal string Hint { get; private set; }
 
         private const long MinRepeat = 350, MaxRepeat = 40000, MinGap = 60000;
+        private const long ShortLoss = 15000, ResumeWindow = 20000, VerifyWindow = 6000;
         private const string Subject = @"(?:海克斯(?:强化)?|强化符文|强化|符文)";
         private const string Selection = @"(?:请?选择" + Subject + "|" + Subject + "选择|" + Subject + ")";
         private static readonly Regex Heading = new Regex(
@@ -28,6 +29,9 @@ namespace HexDesk
         private static readonly Regex Spaces = new Regex(@"\s+");
 
         private long observed, lastCards, firstCards, lastSample, firstSignal, firstPlay, lastPlay;
+        // observed, lostAt, savedAt use the caller's clock. Play and deal times exclude interruptions.
+        private long lostAt, paused, savedAt, restartAt, verifyStart;
+        private int[] verifyIds;
         private int samples, signal;
         private readonly HashSet<int> marks = new HashSet<int>();
         private bool haveCards, settled, advance;
@@ -41,7 +45,8 @@ namespace HexDesk
             Round = 0;
             reason = "全轮 · 缺少轮次依据";
             Hint = reason;
-            observed = lastCards = -1;
+            observed = lastCards = lostAt = restartAt = verifyStart = -1;
+            paused = 0;
             haveCards = false;
             previous = null;
             ClearPending();
@@ -62,22 +67,36 @@ namespace HexDesk
             settled = advance = false;
             signal = 0;
             ownedSignal = null;
+            verifyIds = null;
         }
 
         private void ClearGap()
         {
-            lastSample = firstPlay = lastPlay = -1;
+            lastSample = firstPlay = lastPlay = savedAt = -1;
             samples = 0;
             marks.Clear();
         }
 
         internal void LostFocus(long nowMs)
         {
-            // Neither time spent elsewhere nor an interrupted pair of scans is evidence.
-            observed = Math.Max(observed, nowMs);
+            if (nowMs < 0 || nowMs < observed) return;
+            observed = nowMs;
+            if (lostAt >= 0) return; // Repeated notices cannot renew a short interruption.
+            lostAt = nowMs;
+            long active = nowMs - paused;
+            // Save only a completed, recent battle interval. Never carry a pending
+            // offer, its OCR evidence or a partial count across a loss of focus.
+            bool qualified = EnoughPlay(lastPlay) && active - lastPlay <= ResumeWindow;
             ClearPending();
             ClearGap();
+            if (qualified) savedAt = nowMs;
             Hint = reason;
+        }
+
+        private bool EnoughPlay(long now)
+        {
+            return haveCards && Round > 0 && Round < 4 && now - Math.Max(lastCards, restartAt) >= MinGap &&
+                samples >= 6 && marks.Count >= 4 && lastPlay - firstPlay >= 20000;
         }
 
         private static int Digit(string s)
@@ -227,8 +246,22 @@ namespace HexDesk
                 || scene == null || scene.Cards == null)
             {
                 LostFocus(nowMs);
+                savedAt = -1;
                 return;
             }
+            if (lostAt >= 0)
+            {
+                long away = nowMs - lostAt;
+                paused += away;
+                if (away > ShortLoss)
+                {
+                    savedAt = -1;
+                    restartAt = nowMs - paused;
+                }
+                lostAt = -1;
+            }
+            if (savedAt >= 0 && nowMs - savedAt > ResumeWindow) savedAt = -1;
+            nowMs -= paused;
             if ((scene.Status ?? "").Contains("冲突") ||
                 (scene.Cards.Count > 0 && f.CardLayout != 0 && f.CardLayout != scene.Cards.Count))
             {
@@ -246,11 +279,14 @@ namespace HexDesk
 
             var cards = scene.Cards;
             bool resume = advance && !settled && nowMs - lastCards <= 3500;
+            bool interruptedCheck = resume && verifyIds != null;
             if (cards.Count == 0)
             {
+                var verifying = verifyIds;
                 ClearPending();
                 // A short OCR dropout restarts the stability check, not the entire battle gap.
                 advance = resume;
+                if (interruptedCheck) verifyIds = verifying;
                 Hint = reason;
                 SamplePlay(f, nowMs);
                 return;
@@ -271,11 +307,26 @@ namespace HexDesk
             {
                 ClearPending();
                 firstCards = nowMs;
-                bool enoughPlay = nowMs - lastCards >= MinGap && samples >= 6 &&
-                    marks.Count >= 4 && lastPlay - firstPlay >= 20000;
-                advance = haveCards && Round > 0 && Round < 4 && (resume || enoughPlay) && NewDeal(ids);
+                bool enoughPlay = EnoughPlay(nowMs);
+                advance = haveCards && Round > 0 && Round < 4 &&
+                    (resume || enoughPlay || savedAt >= 0) && NewDeal(ids);
                 freshGap = advance && enoughPlay;
+                if (advance && !freshGap && (savedAt >= 0 || interruptedCheck))
+                {
+                    verifyIds = ids;
+                    if (!interruptedCheck) verifyStart = nowMs;
+                }
                 ClearGap();
+            }
+            if (verifyIds != null && (!ids.SequenceEqual(verifyIds) || nowMs - verifyStart > VerifyWindow))
+            {
+                // A returning old layout cancels the bridge. A different new layout
+                // must start its own two-frame check rather than complete another one.
+                advance = advance && NewDeal(ids) && nowMs - verifyStart <= VerifyWindow;
+                verifyIds = advance ? ids : null;
+                firstCards = nowMs;
+                signal = 0;
+                ownedSignal = null;
             }
             lastCards = nowMs;
             int[] owned;
@@ -301,17 +352,23 @@ namespace HexDesk
                 Hint = reason = "第 " + Round + " 轮 · 依间隔推测";
                 return;
             }
-            bool needsEvidence = evidence > 0 && (evidence <= 8 || Round == 0);
+            bool needsEvidence = evidence > 0 && (evidence <= 4 || Round == 0);
             if (nowMs - firstCards < MinRepeat || (needsEvidence && nowMs - firstSignal < MinRepeat))
             {
                 Hint = reason + " · 待复核";
                 return;
             }
 
-            if (evidence > 0 && evidence <= 8)
+            // Bonus picks and delayed manual entries need not correspond to rounds.
+            // A count can help an unknown start but cannot move an established round.
+            if (evidence > 0 && (evidence <= 4 || (Round == 0 && evidence <= 8)))
             {
-                Round = evidence <= 4 ? evidence : evidence - 4;
-                reason = "第 " + Round + " 轮 · " + (evidence <= 4 ? "画面轮次" : "画面已选数量");
+                int indicated = evidence <= 4 ? evidence : evidence - 4;
+                if (indicated >= Round)
+                {
+                    Round = indicated;
+                    reason = "第 " + Round + " 轮 · " + (evidence <= 4 ? "画面轮次" : "画面已选数量推测");
+                }
             }
             else if (evidence > 8 && Round == 0)
             {
@@ -324,6 +381,7 @@ namespace HexDesk
                 reason = "第 " + Round + " 轮 · 依选卡间隔推测";
             }
             settled = haveCards = true;
+            verifyIds = null;
             previous = ids;
             Hint = reason;
         }

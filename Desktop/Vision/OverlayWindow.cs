@@ -23,7 +23,7 @@ namespace HexDesk
         internal Rectangle Corners, Badge;
         internal string Name, Source, Hint;
         internal Stat Row;
-        internal bool Docked;
+        internal bool Docked, Approximate;
         internal ShopHud Shop;
     }
 
@@ -169,8 +169,8 @@ namespace HexDesk
                         if (hint.Length != 0) links.Add(card.Id, hint);
                     }
                 bool demo = (scene.Status ?? "").StartsWith("演示", StringComparison.Ordinal);
-                string source = (demo ? "演示 · " : approximate ? "请核对 · " : "") +
-                    hero.Name + (round == 0 ? " · 全轮次" : " · 第" + round + "轮");
+                string source = hero.Name + (round == 0 ? " · 全轮" : " · 第" + round + "轮") +
+                    (demo ? " · 演示" : approximate ? " · 近似" : "");
                 foreach (var c in cards)
                 {
                     Stat stat;
@@ -218,7 +218,7 @@ namespace HexDesk
                         if (badge.Bottom >= y-3 && !dock) badge = Rectangle.Empty;
                     }
                     result.Add(new Strip { Area = bounds, Scale = width/264f, Corners = frame, Badge = badge,
-                        Name = name, Source = source, Hint = hintText, Row = stat, Docked = dock,
+                        Name = name, Source = source, Hint = hintText, Row = stat, Docked = dock, Approximate = approximate,
                         Featured = notice == "本组高胜率", WarningLine = warning, LinkLine = link,
                         Lines = content.ToArray(), Notice = notice });
                 }
@@ -291,6 +291,23 @@ namespace HexDesk
             using (var fmt = new StringFormat(StringFormatFlags.NoWrap) { LineAlignment = StringAlignment.Center,
                 Trimming = StringTrimming.EllipsisCharacter, Alignment = align })
                 g.DrawString(value, f, pen, new RectangleF(x,y,w,h), fmt);
+        }
+
+        // Measure the actual typeface under the same world transform as painting.
+        // Share the top row between the two labels instead of truncating the right label.
+        internal static float[] HeaderFit(Graphics g, Strip s)
+        {
+            bool marked=s.Notice.Length!=0;
+            using (var left=new Font("Microsoft YaHei UI",13.3f,FontStyle.Bold,GraphicsUnit.Pixel))
+            using (var right=new Font("Microsoft YaHei UI",12.5f,GraphicsUnit.Pixel))
+            {
+                float a=g.MeasureString(marked?s.Notice:s.Name,left).Width+5;
+                float b=g.MeasureString(s.Source,right).Width+5;
+                float width=marked?151:Math.Max(106,Math.Min(171,Math.Min(b,244-a)));
+                if (!marked && a+b>244) width=Math.Min(171,Math.Max(106,244*b/(a+b)));
+                float other=marked?82:244-width;
+                return new[]{other, width, 13.3f*Math.Min(1,other/a),12.5f*Math.Min(1,width/b)};
+            }
         }
 
         private static void Edge(Graphics g, Color c, float width, params PointF[] points)
@@ -384,9 +401,10 @@ namespace HexDesk
                 Edge(g,Hue(ink,88),1,new PointF(150,31),new PointF(150,68));
                 g.DrawPath(edge,cut);
             }
-            Caption(g,notice ? s.Notice : s.Name,7,0,notice ? 82:132,23,13.3f,
+            var top=HeaderFit(g,s);
+            Caption(g,notice ? s.Notice : s.Name,7,0,top[0],23,top[2],
                 notice ? Color.FromArgb(7,24,32) : Paper,true,notice ? StringAlignment.Center:StringAlignment.Near);
-            Caption(g,s.Source,notice ? 104:137,0,notice ? 151:118,23,12.5f,notice ? Paper:Silver,
+            Caption(g,s.Source,255-top[1],0,top[1],23,top[3],s.Approximate ? Amber : notice ? Paper:Silver,
                 false,StringAlignment.Far);
             using (var gem = new LinearGradientBrush(new Point(11,28),new Point(40,70),deep,Color.FromArgb(8,15,28)))
             using (var rim = new Pen(ink,1.65f))
@@ -413,6 +431,18 @@ namespace HexDesk
             Edge(g,ink,1.8f,new PointF(16,75),new PointF(44,75));
             Edge(g,ink,1.8f,new PointF(220,75),new PointF(248,75));
             g.Restore(state);
+        }
+
+        internal static List<Strip> RefreshNotice(Size size,uint dpi)
+        {
+            var result=new List<Strip>();
+            if (size.Width<480 || size.Height<270 || dpi==0) return result;
+            float scale=Math.Min(3,Math.Max(1,Math.Max(dpi/96f,size.Height/1200f)));
+            scale=Math.Min(scale,size.Width/400f);
+            int width=(int)Math.Round(184*scale),height=(int)Math.Round(36*scale);
+            result.Add(new Strip { Area=new Rectangle((size.Width-width)/2,Math.Max(4,size.Height/12),width,height),
+                Scale=scale, Lines=new[]{"正在复核卡面…"} });
+            return result;
         }
 
         internal static void Paint(Graphics g, IEnumerable<Strip> strips)
@@ -524,8 +554,20 @@ namespace HexDesk
 
         public void Present(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned)
         {
+            if (scene==null) { Clear(); return; }
+            PresentCore(screenBounds,scene,heroId,round,owned);
+        }
+
+        internal void Recheck(Rectangle bounds)
+        {
+            feed=null;
+            PresentCore(bounds,null,0,0,null);
+        }
+
+        private void PresentCore(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned)
+        {
             if (IsDisposed || Disposing) return;
-            if (scene == null || screenBounds.Width < 480 || screenBounds.Height < 270 ||
+            if (screenBounds.Width < 480 || screenBounds.Height < 270 ||
                 screenBounds.Width > 32768 || screenBounds.Height > 32768 ||
                 (long)screenBounds.X + screenBounds.Width > int.MaxValue ||
                 (long)screenBounds.Y + screenBounds.Height > int.MaxValue)
@@ -545,7 +587,8 @@ namespace HexDesk
                     return;
                 }
                 uint dpi = GetDpiForWindow(Handle);
-                strips = OverlayLayout.Plan(screenBounds.Size, dpi, scene, heroId, round, owned,feed);
+                strips = scene==null ? OverlayLayout.RefreshNotice(screenBounds.Size,dpi) :
+                    OverlayLayout.Plan(screenBounds.Size, dpi, scene, heroId, round, owned,feed);
                 if (dpi == 0 || strips.Count == 0 || Bounds != screenBounds) { Clear(); return; }
                 if (!Visible) Show();
                 Invalidate();

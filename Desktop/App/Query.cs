@@ -14,8 +14,8 @@ namespace HexDesk
         internal Hero Hero { get; private set; }
         internal HeroOrigin Origin { get; private set; }
         internal bool Confirmed => Origin!=HeroOrigin.Browse;
-        internal string Identity => Origin==HeroOrigin.Manual?"手选 · "+Hero.Name:
-            Origin==HeroOrigin.Portrait?"头像确认 · "+Hero.Name:"离线查询 · "+Hero.Name;
+        internal string Identity => Confirmed ? Hero.Name+(Origin==HeroOrigin.Manual?" · 手选":" · 头像") :
+            "离线查询 · "+Hero.Name;
         internal int Round { get; private set; }
         internal int[] Owned { get { return owned.ToArray(); } }
         internal int[] Compared { get { return cards.ToArray(); } }
@@ -213,6 +213,7 @@ namespace HexDesk
         {
             if (!Confirmed) SetHero(id,HeroOrigin.Portrait);
         }
+        internal void RestoreHero(int id) { SetHero(id,HeroOrigin.Manual); }
         internal void ForgetHero()
         {
             if (!Confirmed) return;
@@ -227,6 +228,17 @@ namespace HexDesk
             Hero=next;
             heroRows.Invalidate();
             if (reset) ResetMatch(false); else Reload();
+        }
+        // The lifetime of this in-memory snapshot ends on explicit stop/reset or
+        // a subsequent handoff. Never restore a previous comparison or a live offer.
+        internal Action SavePicks()
+        {
+            int[] picks=Owned, ignored=dismissed.ToArray(), detected=recognized.ToArray();
+            return ()=>{
+                cards.Clear();owned.Clear();owned.AddRange(picks);
+                dismissed.Clear();dismissed.UnionWith(ignored);
+                recognized.Clear();recognized.UnionWith(detected);
+            };
         }
         internal void ResetMatch() { ResetMatch(true); }
         internal void ResetMatch(bool clearHero)

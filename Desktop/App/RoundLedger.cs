@@ -43,7 +43,7 @@ namespace HexDesk
             BackColor=Night;
             DoubleBuffered=true;
             heading=Caption(this,"按轮补记",Ink.Text,21,true);
-            help=Caption(this,"点实际拿到的卡，点已选可撤销。轮次可能为推测，重随前的选项也会保留。",Soft,13);
+            help=Caption(this,"轮次有误？已记轮仍可点其他卡，或在右侧找回。点已选可撤销。",Soft,13);
             summary=Caption(this,"",Gold,14,true);
             back=Btn(this,"返回对比",returnToQuery);
             guide=Btn(this,"查看出装与组合  ›",openPlan);
@@ -51,7 +51,7 @@ namespace HexDesk
             for(int i=0;i<5;i++)
             {
                 int r=i;
-                string title=r==0?"额外卡  /  随机模式":"第 "+r+" 轮";
+                string title=r==0?"找回  /  额外卡":"第 "+r+" 轮";
                 heads[r]=Caption(this,title,r==0?Gold:Ink.Text,16,true);
                 notes[r]=Caption(this,"",Soft,13);
                 var list=choices[r]=Add(this,new Rows(54){AccessibleName=title,EmptyText=r==0?"未找到，换个关键词":"尚无完整候选"});
@@ -62,7 +62,7 @@ namespace HexDesk
             searchBox=Add(this,new Canvas { BackColor=Stroke });
             find=Caption(searchBox,"查找",Soft,13);
             search=Add(searchBox,new TextBox {Font=Face(),BorderStyle=BorderStyle.None,ForeColor=Ink.Text,
-                BackColor=Stroke,MaxLength=64,AccessibleName="额外卡查找"});
+                BackColor=Stroke,MaxLength=64,AccessibleName="找回各轮候选或随机模式额外卡"});
             find.Click+=(s,e)=>search.Focus();
             search.TextChanged+=(s,e)=>Filter();
             for(int i=0;i<undo.Length;i++)
@@ -83,9 +83,29 @@ namespace HexDesk
         {
             string key=search.Text.Trim();
             if(key=="命令武器" || key=="命运武器" || key=="命令之武器") key="命运之武器";
-            results=seen[0].Concat(cards.Keys.OrderBy(id=>cards[id].Name)).Distinct()
+            // Cross-round recovery deliberately ignores ownership and inferred round.
+            results=seen[0].Concat(Enumerable.Range(1,4).Reverse().SelectMany(r=>seen[r]))
+                .Concat(cards.Keys.OrderBy(id=>cards[id].Name)).Distinct()
                 .Where(id=>CardName(id).IndexOf(key,StringComparison.OrdinalIgnoreCase)>=0).ToArray();
             choices[0].RefreshRows(results.Length);
+        }
+        internal Action SaveChoices()
+        {
+            var history=seen.Select(row=>row.ToArray()).ToArray();
+            var groups=latest.Select(row=>row.ToArray()).ToArray();
+            var mapping=assigned.ToArray();
+            return ()=>{
+                Interrupt();
+                for(int r=0;r<5;r++)
+                {
+                    // A reconnect may already have seen another valid offer.
+                    foreach(int id in history[r]) if(!seen[r].Contains(id)) seen[r].Add(id);
+                    if(latest[r].Length==0) latest[r]=groups[r];
+                }
+                assigned.Clear();
+                foreach(var pair in mapping) assigned[pair.Key]=pair.Value;
+                search.Clear();Filter();
+            };
         }
         internal void Reset()
         {
@@ -115,14 +135,14 @@ namespace HexDesk
             if(latest[round].SequenceEqual(ids) && !moved) return false;
             if(pending)
             {
-                tentative=round;until=now+5000;
+                tentative=round;until=now+6500;
                 before=Candidates(round);previous=latest[round];
             }
             else tentative=-1;
             latest[round]=(int[])ids.Clone();
             seen[round].RemoveAll(ids.Contains);
             seen[round].InsertRange(0,ids);
-            if(round==0 || moved) Filter();
+            Filter();
             return true;
         }
         internal void Note(int id,int round)
@@ -141,7 +161,7 @@ namespace HexDesk
             held=query.Owned;
             heading.Text="按轮补记    /    "+query.Hero.Name;
             summary.Text="已选 "+held.Length+" / "+Book.MaxOwned+"    ·    "+(Pending>0?Pending+" 轮待补记":"点已选可撤销")+
-                "     /     额外卡单独记入，不会覆盖前四轮";
+                "     /     右侧找回或随机模式额外卡单独记入，不覆盖前四轮";
             for(int r=1;r<=4;r++)
             {
                 int taken=assigned.Values.Count(x=>x==r);
@@ -189,7 +209,12 @@ namespace HexDesk
             var tone=Rarity(cards[id].Rarity);
             Gem(g,new Rectangle(D(9),r.Y+D(12),D(10),D(13)),tone);
             Write(g,cards[id].Name,new Rectangle(D(25),r.Y+D(3),r.Width-D(29),D(26)),chosen?Mint:Ink.Text,14,true);
-            string origin=round==0?(seen[0].Contains(id)?"未分轮":"手动"):recent?"最近":"重随前";
+            string origin=recent?"最近":"较早";
+            if(round==0)
+            {
+                int from=Enumerable.Range(1,4).LastOrDefault(bucket=>seen[bucket].Contains(id));
+                origin=from>0?"第 "+from+" 轮见过":seen[0].Contains(id)?"未分轮":"手动";
+            }
             if(chosen)
             {
                 int credited;

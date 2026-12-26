@@ -47,7 +47,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  1.1.2    /    海克斯大乱斗";
+            Text="海斗助手  1.1.3    /    海克斯大乱斗";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -91,7 +91,7 @@ namespace HexDesk
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
             query.MatchReset+=()=>{
-                bought.Clear();focus=0;planKey="";ledger.Reset();
+                bought.Clear();focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
                 matchWindow=target!=null && target.MatchClient?target.Handle:IntPtr.Zero;matchEnded=false;
                 ResetRounds();
             };
@@ -99,7 +99,7 @@ namespace HexDesk
                 if (!updatingFromScan) CancelScan();
                 UpdateContext();
                 if (page>=0) { RefreshPlan(); SyncPanels(); }
-                Say(query.Identity+"    ·    "+(query.Round==0?"全轮次":"第 "+query.Round+" 轮")+"    ·    已选 "+query.Owned.Length+" 张");
+                Say(ShortContext());
             };
             review.HeroRequested+=id=> { query.SelectHero(id); SwitchPage(0); };
 
@@ -169,7 +169,9 @@ namespace HexDesk
                 Put(matchScores[i]=Caption(matchPanel,"",Mint,13),14+i%2*394,26+i/2*28,387,27);
             matchPanel.BringToFront();
             Put(Btn(box,"演示三选一",Demo),24,439,130,28);
-            Put(Caption(box,"自动保留候选，不会猜选。点「按轮补记」确认，快捷记卡可选。演示会重置本局。",Gold,13),164,438,660,31);
+            Put(nextGame=Btn(box,"连续对局 · 开",ToggleNextGame),164,439,150,28);
+            Put(restore=Btn(box,"重连恢复上局",RestorePrevious),323,439,140,28);
+            Put(Caption(box,"自动留候选，按轮补记确认。演示会重置本局。",Gold,13),473,438,357,31);
             Put(Btn(box,"打开模拟卡面",Simulate),24,470,188,36);
             Put(Btn(box,"导入本地图片",Import),229,470,188,36);
             Put(Btn(box,"检查系统支持",CheckSystem),434,470,188,36);
@@ -254,6 +256,7 @@ namespace HexDesk
         }
         private void PlanChanged(string text)
         {
+            FollowStatus();
             HideOverlay();
             RefreshPlan();
             SyncPanels();
@@ -286,8 +289,9 @@ namespace HexDesk
         }
         private void RecordOffer(Scene scene)
         {
-            if(ledger.Record(query.Round,scene.Cards.Select(c=>c.Id).ToArray(),
-                Tracking && tracker.Hint.Contains("待复核"),clock.ElapsedMilliseconds)) SyncLedger();
+            bool verifying=Tracking && deferRound;
+            if(ledger.Record(verifying?0:query.Round,scene.Cards.Select(c=>c.Id).ToArray(),
+                verifying,clock.ElapsedMilliseconds)) SyncLedger();
         }
         private void SyncLedger()
         {
@@ -319,7 +323,7 @@ namespace HexDesk
             ledger.Visible=index==6;
             if (index!=1) nav[1].ForeColor=Gold;
             SyncPanels();
-            Say(index==4?resultLabel.Text:index==2 && benchNote.Length>0?benchNote:query.Identity+"    ·    已选 "+query.Owned.Length+" 张    /    统计仅供参考，选择由你决定");
+            Say(index==2 && benchNote.Length>0?benchNote:ShortContext());
         }
         private void Say(string s) { status.Text=s; }
         private readonly List<Action> metrics=new List<Action>();
@@ -498,7 +502,7 @@ namespace HexDesk
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { timer.Dispose(); overlay.Dispose(); }
+            if (disposing) { timer.Dispose(); overlay.Dispose(); follower.Clear(); }
             base.Dispose(disposing);
             if (disposing && planData!=null) planData.Dispose();
         }
