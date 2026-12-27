@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Text;
 
 namespace HexDesk
 {
@@ -38,19 +40,36 @@ namespace HexDesk
     // Geometry is short lived. No result or score may be repainted on a miss.
     internal sealed class CardContinuity
     {
-        internal const int PollMs=550, RetryMs=180, LifeMs=3000, DisplayMs=4500, PartialMs=1500;
+        internal const int PollMs=550, RetryMs=180, LifeMs=3000, DisplayMs=4500, PartialMs=1500, HoldMs=950;
+        private static List<Aug> labelSource;
+        private static HashSet<string> allLabels;
         private WindowTarget owner;
         private Rectangle area;
         private long deadline,fullUntil,pairUntil;
         private int layout;
         private int[] pairSlots;
         private bool geometryOnly,noticeAllowed;
-        private int misses;
+        private int misses,holdMisses,quickMisses;
         private SeenCard[] cards;
+        private HashSet<string> currentLabels;
+        private static string Key(string value)
+        {
+            return new string((value??"").Normalize(NormalizationForm.FormKC).Where(c=>char.IsLetterOrDigit(c)||c=='!').ToArray());
+        }
+        private static HashSet<string> Labels()
+        {
+            var src=Book.Augments;
+            if (!ReferenceEquals(labelSource,src))
+            {
+                allLabels=new HashSet<string>(src.Select(a=>Key(a.Name)).Where(k=>k.Length>0));
+                labelSource=src;
+            }
+            return allLabels;
+        }
         internal void Clear()
         {
-            owner=null; cards=null; pairSlots=null; layout=0;
-            deadline=fullUntil=pairUntil=0; geometryOnly=noticeAllowed=false; misses=0;
+            owner=null; cards=null; pairSlots=null; currentLabels=null; layout=0;
+            deadline=fullUntil=pairUntil=0; geometryOnly=noticeAllowed=false; misses=holdMisses=quickMisses=0;
         }
         internal long Confirm(WindowTarget source,Rectangle bounds,ScanFrame frame,Scene scene,long now)
         {
@@ -63,6 +82,7 @@ namespace HexDesk
             geometryOnly=scene.Status.Contains("近似");
             noticeAllowed=safe && source.MatchClient && frame.CardLayout==layout;
             cards=safe && (!geometryOnly || noticeAllowed)?scene.Cards.Select(Clone).ToArray():null;
+            if (cards!=null) currentLabels=new HashSet<string>(cards.Select(c=>Key(c.Label)));
             fullUntil=now+LifeMs;
             return deadline=now+DisplayMs;
         }
@@ -99,9 +119,39 @@ namespace HexDesk
             }
             if (now>=fullUntil && (f.CardLayout!=layout || pairSlots==null || !pairSlots.SequenceEqual(slots))) return false;
             pairSlots=slots;
-            misses=0;
+            misses=holdMisses=quickMisses=0;
             pairUntil=f.CardLayout==layout?now+LifeMs:fullUntil;
             expiry=deadline=pairUntil;
+            return true;
+        }
+        // Absorb a single transient OCR/layout dropout without blinking the overlay,
+        // provided no shop, scoreboard, match-end marker or new card title appeared.
+        internal bool Hold(WindowTarget source,Rectangle bounds,ScanFrame f,Scene scene,long now,out long expiry)
+        {
+            expiry=0;
+            if (holdMisses>=1 || cards==null || geometryOnly || !Current(source,bounds,now) ||
+                f==null || !string.IsNullOrEmpty(f.Error) || f.Width!=bounds.Width || f.Height!=bounds.Height ||
+                !Ambiguous(scene) || !VisionService.SafeRefresh(f)) return false;
+            var known=Labels();
+            if (f.Lines!=null)
+            {
+                foreach (var line in f.Lines)
+                {
+                    if (line==null || string.IsNullOrEmpty(line.Text)) continue;
+                    string token=Key(line.Text);
+                    if (token.Length>0 && known.Contains(token) &&
+                        (currentLabels==null || !currentLabels.Contains(token))) return false;
+                }
+            }
+            holdMisses++;
+            quickMisses++;
+            expiry=Math.Min(deadline,now+HoldMs);
+            return expiry>now;
+        }
+        internal bool KeepQuickRetry(WindowTarget source,Rectangle bounds,long now)
+        {
+            if (!Current(source,bounds,now) || quickMisses>=3) return false;
+            quickMisses++;
             return true;
         }
         internal static bool Ambiguous(Scene scene)

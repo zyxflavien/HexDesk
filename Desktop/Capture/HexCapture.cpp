@@ -405,6 +405,7 @@ std::wstring compact(std::wstring text);
 struct Panels {
     TitleRow row;
     std::array<bool,4> visible{};
+    int strong=0, supported=0;
 };
 
 // Per-slot votes belong only to this frame. Fold width and case for Latin
@@ -657,7 +658,9 @@ Panels panelLayout(Buffer const& image,int w,int h,int count,bool dim=false) {
         }
         if (edges) ++supported;
     }
-    if (strong<count-1 || supported<count-1) return {};
+    layout.strong=strong;
+    layout.supported=supported;
+    if (strong<(count==4?count:count-1) || supported<count-1) return {};
     if (dim && (supported<count || strong<count+1)) return {};
 
     // Locate the common title baseline relative to the card panels. Require
@@ -667,7 +670,7 @@ Panels panelLayout(Buffer const& image,int w,int h,int count,bool dim=false) {
     // Exclude the smaller category badges below the heading. A badge can
     // stay visible while the heading itself is blank during a refresh.
     for (int cy=int(.396*h);cy<.421*h;cy+=std::max(1,half/3)) {
-        int present=0, score=0;
+        int present=0, score=0, brightened=0;
         std::array<bool,4> visible{};
         for (int i=0;i<count;++i) {
             int cx=layout.row.centers[i],dark=0,ink=0,blank=0,n=0;
@@ -677,17 +680,22 @@ Panels panelLayout(Buffer const& image,int w,int h,int count,bool dim=false) {
                     auto c=p+(y*w+cx+dx)*4;
                     ++n;
                     if (c[0]+c[1]+c[2]<16) ++blank;
-                    else if (c[0]<90 && c[1]<75 && c[2]<65) ++dark;
+                    else if (c[0]<110 && c[1]<95 && c[2]<85) ++dark;
                     else if (dim ? (c[2]>110 && c[1]>100 && c[0]>90) :
                                   (c[2]>160 && c[1]>150 && c[0]>100)) {
                         ++ink; first=std::min(first,dx); last=std::max(last,dx);
                     }
                 }
             }
-            if (dark<.53*n || blank>.18*n) {
-                // A roll effect may obscure one title while every border
-                // is intact. Never read or label the affected column.
-                if (!dim && strong==2*count && blank<=.18*n && dark>.24*n) continue;
+            if (dark<.50*n || blank>.18*n) {
+                // A hover glow or roll effect may brighten one column while borders
+                // remain intact. Allow at most one brightened column.
+                if (!dim && strong>=2*count-2 && blank<=.18*n && dark>.20*n && ++brightened<=1) {
+                    if (ink>.015*n && ink<.36*n && last-first>.026*h && std::abs(last+first)<.045*h) {
+                        visible[i]=true; ++present; score+=ink;
+                    }
+                    continue;
+                }
                 score=0; break;
             }
             if (ink>.015*n && ink<.36*n && last-first>.026*h && std::abs(last+first)<.045*h) {
@@ -709,7 +717,11 @@ Panels panelLayout(Buffer const& image,int w,int h,int count,bool dim=false) {
 Panels locatePanels(Buffer const& image,int w,int h) {
     if (h<640 || w<h*1.5 || w>h*2.5) return {};
     auto three=panelLayout(image,w,h,3),four=panelLayout(image,w,h,4);
-    if (bool(three.row.count)==bool(four.row.count)) return {};
+    if (three.row.count && four.row.count) {
+        if (three.supported==3 && three.strong>=5 && four.strong<three.strong) return three;
+        if (four.supported==4 && four.strong>=7 && three.strong<four.strong) return four;
+        return {};
+    }
     return three.row.count ? three : four;
 }
 
