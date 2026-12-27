@@ -50,7 +50,10 @@ namespace HexDesk
         private long rejectAt;
         private Rectangle rejectArea;
         private string portraitIssue="";
-        private string PortraitHelp => automatic && NeedsSelf && !matchEnded && !waiting && managedStage!=1 &&
+        // Keep only the correction shortcut during a pause, never identity evidence.
+        private bool pausedCorrection;
+        private string PortraitHelp => !automatic && pausedCorrection && target!=null && !query.Confirmed
+            ? "本局英雄待确认" : automatic && NeedsSelf && !matchEnded && !waiting && managedStage!=1 &&
             !target.Synthetic && liveStage!="选人" ? portraitIssue : "";
         private void ClearPortraitIssue()
         {
@@ -964,7 +967,7 @@ namespace HexDesk
         {
             ForgetSkin();
             if(!keepDiscovery)discover=false;
-            liveStage="";provisional=Array.Empty<int>();ForgetCandidate();managedStage=0;
+            pausedCorrection=false;liveStage="";provisional=Array.Empty<int>();ForgetCandidate();managedStage=0;
             probeAt=0;
             if(target!=null || waiting) Note(wait?LogEvent.Waiting:LogEvent.Unbind,
                 wait?LogReason.Waiting:closing?LogReason.Closed:LogReason.Changed);
@@ -1097,6 +1100,7 @@ namespace HexDesk
                 State(discover?"已恢复全自动。":"已暂停，点「恢复识别」继续。");return;
             }
             if (target==null) { State("请先选择并绑定窗口。"); return; }
+            pausedCorrection=automatic && (PortraitHelp.Length>0 || entryHero!=0);
             CancelScan();
             automatic=!automatic;hudTrusted=false;
             if(managedStage!=0){discover=automatic;ForgetCandidate();probeAt=0;}

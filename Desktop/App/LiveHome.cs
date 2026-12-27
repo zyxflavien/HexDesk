@@ -28,7 +28,8 @@ namespace HexDesk
         private GearPlan gear;
         private GearStep[] route = Array.Empty<GearStep>();
         private ArsenalData icons;
-        private bool ownIcons, triedIcons, paused, draft;
+        private bool ownIcons, triedIcons, paused, draft, canResume;
+        private string PauseLabel => paused ? "恢复识别" : "暂停识别";
         private string stage = "", portraitHelp = "", inventory = "", draftHint = "";
         private bool NeedHero => portraitHelp.Length>0;
         private int round, hot = None, pressed = None, cursor = None, w, h, gap, pad;
@@ -78,7 +79,7 @@ namespace HexDesk
         }
 
         internal void Present(Hero hero, bool confirmed, string stage, int round, int[] owned,
-            int[] compared, GearPlan plan, int[] visibleHeroes, bool paused, string issue = null, string inventoryStatus = null,string carried = null)
+            int[] compared, GearPlan plan, int[] visibleHeroes, bool paused, string issue = null, string inventoryStatus = null,string carried = null,bool canResume = true)
         {
             bool lastMode = Overview;
             int lastAction = MainPage;
@@ -86,9 +87,12 @@ namespace HexDesk
             int current = round>=1 && round<=4 ? round : 0;
             this.stage = (stage ?? "").Trim().Replace('\r',' ').Replace('\n',' ');
             this.paused = paused;
+            this.canResume = canResume;
             inventory=inventoryStatus??"";
             draftHint=carried??"";
-            AccessibleDescription=draftHint.Length>0?draftHint:inventory;
+            AccessibleDescription=PauseLabel+(paused && !canResume?"（打开设置）":"");
+            string detail=draftHint.Length>0?draftHint:inventory;
+            if(detail.Length>0)AccessibleDescription+="  ·  "+detail;
             bench = (visibleHeroes ?? Array.Empty<int>()).Where(heroes.ContainsKey).Distinct()
                 .Select(id=>heroes[id]).ToArray();
             held = (owned ?? Array.Empty<int>()).Where(cards.ContainsKey).Distinct().Take(Book.MaxOwned).ToArray();
@@ -107,7 +111,7 @@ namespace HexDesk
                 }
             }
             me = active;
-            portraitHelp = !paused && !draft && me==null ? (draftHint.Length>0?draftHint:issue??"") : "";
+            portraitHelp = !draft && me==null ? (draftHint.Length>0?draftHint:issue??"") : "";
             AccessibleName=NeedHero ? "本局 · "+portraitHelp+" · 手选英雄" : "本局";
             this.round = current;
             gear = me!=null && !draft ? plan : null;
@@ -116,8 +120,7 @@ namespace HexDesk
             EnsureIcons();
             if(lastMode!=Overview || lastAction!=MainPage)
             {
-                hot=pressed=cursor=None;
-                Cursor=Cursors.Default;
+                ClearChangingZones();
             }
             if(CanReview) AccessibleDescription+="  ·  按批补记，最近完整候选，点击确认或撤销。";
             Arrange();
@@ -138,7 +141,7 @@ namespace HexDesk
                 groups.Length!=0 && !groups.Last().SequenceEqual(batches.Last());
             bool changed=newer || !saved.SequenceEqual(marks) || !reliable.SequenceEqual(verified);
             if(!changed)return;
-            pressed=hot=cursor=None;
+            ClearChangingZones();
             batches=groups;verified=reliable;marks=saved;
             if(newer)manualBatch=false;
             if(newer || batch>=groups.Length || !manualBatch && batches[batch].Any(marks.Contains))
@@ -200,7 +203,15 @@ namespace HexDesk
         private bool Overview => me==null || draft;
         private bool UnknownCards => me==null && choices.Length>0;
         private string Scope => round==0 ? "全轮" : "第 "+round+" 轮";
-        private int MainPage => paused ? Pause : draft ? 2 : UnknownCards || NeedHero ? 0 : 8;
+        private int MainPage => draft ? 2 : UnknownCards || NeedHero ? 0 : 8;
+
+        private void ClearChangingZones()
+        {
+            // The one fixed control keeps keyboard focus even when the page data changes.
+            if(cursor!=Pause)cursor=None;
+            if(pressed!=Pause)pressed=None;
+            if(hot!=Pause){hot=None;Cursor=Cursors.Default;}
+        }
 
         internal void Arrange()
         {
@@ -221,7 +232,6 @@ namespace HexDesk
             {
                 left = new Rectangle(0,bh+gap,w,h-bh-gap);
                 AddZone(Primary,primary);
-                if (!paused) AddZone(Pause,pauseButton);
                 OfferZones();
                 if(!Reviewing) AddZone(UnknownCards || NeedHero?0:2,left);
             }
@@ -236,8 +246,8 @@ namespace HexDesk
                 if(!Reviewing)AddZone(0,left);
                 AddZone(1,right);
                 AddZone(6,tray);
-                AddZone(Pause,pauseButton);
             }
+            AddZone(Pause,pauseButton);
             if (!zones.Any(z=>z.Key==cursor)) cursor=zones[0].Key;
             Invalidate();
         }
@@ -302,7 +312,7 @@ namespace HexDesk
         }
         protected override bool IsInputKey(Keys k)
         {
-            return k==Keys.Left || k==Keys.Right || k==Keys.Up || k==Keys.Down || k==Keys.Enter || base.IsInputKey(k);
+            return k==Keys.Left || k==Keys.Right || k==Keys.Up || k==Keys.Down || k==Keys.Enter || k==Keys.Space || base.IsInputKey(k);
         }
         protected override void OnKeyDown(KeyEventArgs e)
         {
@@ -490,7 +500,7 @@ namespace HexDesk
             using(var b=new SolidBrush(Color.FromArgb(34,color))) g.FillEllipse(b,Box(x,y+3,16,16));
             using(var b=new SolidBrush(color)) g.FillEllipse(b,Box(x+4,y+7,8,8));
             string text=stage.Length>0?stage:me!=null?"对局中":draft?"英雄选择":"等待对局";
-            if(paused) text="已暂停  ·  "+text;
+            if(paused) text=canResume?"已暂停":"全自动已关闭";
             if(!Overview) text+="    /    "+Scope;
             Label(g,text,x+24,y,width-24,22,color,14,true);
         }
@@ -509,20 +519,20 @@ namespace HexDesk
                     textX+=104; width-=104;
                 }
                 Status(g,textX,top,width);
-                string title=paused?"自动识别已暂停":draft?"备战席已就绪":NeedHero?portraitHelp:UnknownCards?"等待确认英雄":"准备好，随时开局";
+                string title=paused?(canResume?"随时可以继续":"当前为离线模式"):draft?"备战席已就绪":NeedHero?portraitHelp:UnknownCards?"等待确认英雄":"准备好，随时开局";
                 if(me!=null && !paused) title=me.Name;
                 if(draftHint.Length>0 && !paused) title=draftHint;
                 if(Reviewing && !paused && !NeedHero)title="核对本局已选";
-                string sub=paused?"继续识别后，将根据前台对局更新本页。":draft?"按画面顺序查看胜率，挑选适合这局的英雄。":
+                string sub=paused?(canResume?"点右上角「恢复识别」，继续跟随前台对局。":"点右上角「恢复识别」，在设置中选择连接方式。"):draft?"按画面顺序查看胜率，挑选适合这局的英雄。":
                     NeedHero?"切回游戏会继续识别，也可以现在手选，保留本局记录。":
                     UnknownCards?"确认本人英雄后，即可查看这组卡的胜率。":"回到游戏前台，识别到英雄后自动显示选卡与出装。";
                 if(draftHint.Length>0 && !paused) sub=draft?"进局后用头像和技能复核，换人会重新核对。":"正在复核头像与技能。英雄不对时，可手选纠正。";
                 if(Reviewing && !paused && !NeedHero)sub="按批查看最近完整候选，点击实际选择的卡名。";
                 Label(g,title,textX,top+32,width,54,Ink.Text,draftHint.Length>0?24:bh>=300?36:31,true);
                 Label(g,sub,textX,top+90,width+20,28,Soft,15);
-                string action=paused?"继续识别":draft?"对比英雄":NeedHero?"手选英雄":UnknownCards?"确认英雄":"查海克斯";
+                string action=draft?"对比英雄":NeedHero?"手选英雄":UnknownCards?"确认英雄":"查海克斯";
                 Tile(g,primary,hot==Primary?C(0x81F3D9):Mint,9);
-                Icon(g,paused?5:draft?2:UnknownCards || NeedHero?0:3,x+15,primary.Y+11,Night,20);
+                Icon(g,draft?2:UnknownCards || NeedHero?0:3,x+15,primary.Y+11,Night,20);
                 Label(g,action,x+45,primary.Y,85,42,Night,15,true);
                 Icon(g,6,primary.Right-31,primary.Y+13,Night,16);
             }
@@ -549,13 +559,13 @@ namespace HexDesk
                 Label(g,Valid(me.Win,me.Count)?"英雄胜率  "+Rate(me.Win)+"    ·    "+Sample(me.Count):"暂无英雄胜率样本",
                     x,top+72,width,26,Soft,14);
             }
-            if(!Overview || !paused)
-            {
-                var b=pauseButton;
-                Tile(g,b,paused?Mint:hot==Pause?Hot:C(0x10283B),8,paused?Mint:C(0x3D6072));
-                Icon(g,paused?5:4,b.X+12,b.Y+8,paused?Night:Ink.Text,18);
-                Label(g,paused?"继续识别":"暂停识别",b.X+38,b.Y,74,b.Height,paused?Night:Ink.Text,14,true);
-            }
+            var b=pauseButton;
+            bool hover=hot==Pause;
+            var fill=paused?(hover?C(0x86F5DD):Mint):(hover?Hot:C(0x10283B));
+            var ink=paused?Night:Ink.Text;
+            Tile(g,b,fill,8,paused?Mint:hover?Mint:C(0x56798C));
+            Icon(g,paused?5:4,b.X+12,b.Y+8,ink,18);
+            Label(g,PauseLabel,b.X+38,b.Y,74,b.Height,ink,14,true);
         }
 
         private static bool Valid(double win,int n) => n>0 && win>=0 && win<=1;
@@ -827,12 +837,12 @@ namespace HexDesk
             if(Overview) { if(!Reviewing)IdleBody(g); }
             else { Owned(g); if(!Reviewing)Comparison(g); Equipment(g); }
             DrawOffers(g);
-            if(Focused && ShowFocusCues)
+            if(Focused && (ShowFocusCues || cursor==Pause))
             {
                 foreach(var z in zones.Where(z=>z.Key==cursor))
                 {
                     var r=z.Value; r.Inflate(-3,-3);
-                    Tile(g,r,Color.Transparent,8,Mint);
+                    Tile(g,r,Color.Transparent,6,cursor==Pause && paused?Night:Mint);
                 }
             }
             g.Restore(saved);

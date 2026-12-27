@@ -115,13 +115,14 @@ namespace HexDesk
                 bool identified=!prior && query.Confirmed;
                 var compared=prior?Array.Empty<int>():!identified && liveStage=="选卡"?provisional:query.Compared;
                 bool offerPane=liveStage!="选人" && !(inFront && liveStage=="选卡");
-                string key=offers.Revision+"|"+offerPane+"|"+stage+"|"+DraftStatus+"|"+HomeInventory+"|"+PortraitHelp+"|"+identified+"|"+prior+"|"+query.Hero.Id+"|"+query.Round+"|"+IsPaused+"|"+
+                string key=offers.Revision+"|"+offerPane+"|"+stage+"|"+DraftStatus+"|"+HomeInventory+"|"+PortraitHelp+"|"+identified+"|"+prior+"|"+query.Hero.Id+"|"+query.Round+"|"+IsPaused+"|"+discoveryEnabled+"|"+
                     planKey+"|"+string.Join(",",compared)+"|"+string.Join(",",seen)+"|"+string.Join(",",query.Owned);
                 if(lastHome!=key)
                 {
                     home.Offers(offerPane?offers.Rows:Array.Empty<int[]>(),offerPane?offers.Verified:Array.Empty<bool>(),query.Owned);
                     home.Present(identified?query.Hero:null,identified,stage,prior?0:query.Round,prior?Array.Empty<int>():query.Owned,
-                        compared,identified?plan:null,seen,IsPaused,PortraitHelp,HomeInventory,DraftStatus);
+                        compared,identified?plan:null,seen,IsPaused,PortraitHelp,HomeInventory,DraftStatus,
+                        target!=null || discoveryEnabled);
                     lastHome=key;
                 }
             }
@@ -259,7 +260,7 @@ namespace HexDesk
                     g.DrawLines(p,new[]{new Point(D(23),D(32)),new Point(D(33),D(27)),new Point(D(41),D(32)),new Point(D(51),D(26))});
                 }
                 Fill(g,Gold,new Rectangle(D(35),D(19),D(5),D(5)));
-                Write(g,"2.1.1",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
+                Write(g,"2.1.2",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
             };
         }
         private void SetUpPreferences()
