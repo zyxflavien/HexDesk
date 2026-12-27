@@ -2,7 +2,7 @@
 
 海克斯大乱斗的 Windows 桌面助手。选人看英雄胜率，局内比海克斯、查组合和下一件装备。支持 Windows 10 / 11 64 位。
 
-**[下载 2.0.3 源码 ZIP](https://github.com/zyxflavien/HexDesk/archive/refs/tags/v2.0.3.zip)**　·　已经有 `海斗助手.exe`？直接跳到[进游戏怎么用](#进游戏怎么用)。
+**[下载最新源码 ZIP](https://github.com/zyxflavien/HexDesk/archive/refs/heads/main.zip)**　·　已经有 `海斗助手.exe`？直接跳到[进游戏怎么用](#进游戏怎么用)。
 
 ## 第一次安装
 

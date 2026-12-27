@@ -129,7 +129,7 @@ namespace HexDesk
         internal bool Hold(WindowTarget source,Rectangle bounds,ScanFrame f,Scene scene,long now,out long expiry)
         {
             expiry=0;
-            if (holdMisses>=1 || cards==null || geometryOnly || !Current(source,bounds,now) ||
+            if (holdMisses>=1 || source==null || !source.MatchClient || pairSlots!=null || cards==null || geometryOnly || !Current(source,bounds,now) ||
                 f==null || !string.IsNullOrEmpty(f.Error) || f.Width!=bounds.Width || f.Height!=bounds.Height ||
                 (f.CardLayout!=0 && f.CardLayout!=layout) ||
                 (f.IconScores!=null && f.IconScores.Keys.Any(k=>k/10!=layout || k%10>=layout)) ||
@@ -144,7 +144,10 @@ namespace HexDesk
                     if (token.Contains("选择皮肤") || token.Contains("皮肤选择") || token.Contains("选择你的皮肤") ||
                         token.Contains("更换皮肤") || token=="已锁定" || token=="调整符文") return false;
                     if (token.Length>0 && known.Contains(token) &&
-                        (currentLabels==null || !currentLabels.Contains(token))) return false;
+                        (currentLabels==null || !currentLabels.Contains(token) ||
+                         !cards.Any(c=>Key(c.Label)==token &&
+                             Math.Abs((line.X+line.Width*.5)/f.Width-c.X)<=.0181 &&
+                             Math.Abs((line.Y+line.Height*.5)/f.Height-c.TitleCenter)<=.025))) return false;
                 }
             }
             holdMisses++;
@@ -154,7 +157,9 @@ namespace HexDesk
         }
         internal bool KeepQuickRetry(WindowTarget source,Rectangle bounds,long now)
         {
-            if (!Current(source,bounds,now) || quickMisses>=3) return false;
+            if (source==null || !source.MatchClient || !Current(source,bounds,now) || quickMisses>=3) return false;
+            // Keep only the retry budget. A lost frame cannot anchor later titles.
+            cards=null;currentLabels=null;pairSlots=null;fullUntil=pairUntil=0;
             quickMisses++;
             return true;
         }
