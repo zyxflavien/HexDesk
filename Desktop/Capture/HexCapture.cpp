@@ -536,14 +536,14 @@ TitleRow findTitles(Buffer const& image, int w, int h, int count) {
                     int b=pixel[0],g=pixel[1],r=pixel[2];
                     samples++;
                     if (r+g+b<16) blank++;
-                    else if (r<35 && g<45 && b>12 && b<60) panel++;
+                    else if (b<110 && g<95 && r<85) panel++;
                     else if (r>170 && g>160 && b>120) {
                         ink++;
                         first=std::min(first,dx); last=std::max(last,dx);
                     }
                 }
             }
-            if (panel<samples*.52 || blank>samples*.15 || ink<samples*.018 ||
+            if (panel<samples*.48 || blank>samples*.15 || ink<samples*.018 ||
                 ink>samples*.34 || last-first<.03*h || std::abs(first+last)>.046*h) {
                 score=0; break;
             }
@@ -754,14 +754,71 @@ bool checkEnding(OcrEngine const& engine, Buffer const& image, int w, int h,
     return false;
 }
 
+Panels seededRow(Buffer const& image, int w, int h, std::vector<TextBox> const& lines, int count) {
+    Panels seeded;
+    for (int i=0;i<count;++i)
+        seeded.row.centers[i]=int(std::round(w*.5+(i-(count-1)*.5)*h*.34));
+    std::array<int,4> hitY{};
+    int found=0, ySum=0, yMin=h, yMax=0;
+    for (int i=0;i<count;++i) {
+        int cx=seeded.row.centers[i];
+        int bestY=-1;
+        for (auto const& l:lines) {
+            int ly=l.y+l.h/2;
+            if (ly<.385*h || ly>.435*h || l.h<.011*h || l.h>.037*h ||
+                l.w<.026*h || l.w>.28*h || std::abs(l.x+l.w*.5-cx)>=.033*h) continue;
+            if (bestY>=0) return {};
+            bestY=ly;
+        }
+        if (bestY>=0) {
+            hitY[i]=bestY; ++found; ySum+=bestY;
+            yMin=std::min(yMin,bestY); yMax=std::max(yMax,bestY);
+        }
+    }
+    if (found<count-1 || found>=count || yMax-yMin>.014*h) return {};
+    int cy=ySum/found, half=int(.016*h), radius=int(.11*h), step=std::max(1,h/720);
+    auto p=image.data();
+    int missing=0;
+    for (int i=0;i<count;++i) {
+        if (hitY[i]) { seeded.visible[i]=true; continue; }
+        int cx=seeded.row.centers[i], dark=0, ink=0, blank=0, n=0;
+        if (cx-radius<0 || cx+radius>=w || cy-half<0 || cy+half>=h) return {};
+        int first=radius, last=-radius;
+        for (int y=cy-half;y<=cy+half;y+=step) {
+            for (int dx=-radius;dx<=radius;dx+=step) {
+                auto c=p+(y*w+cx+dx)*4;
+                ++n;
+                if (c[0]+c[1]+c[2]<16) ++blank;
+                else if (c[0]<110 && c[1]<95 && c[2]<85) ++dark;
+                else if (c[2]>150 && c[1]>140 && c[0]>95) {
+                    ++ink; first=std::min(first,dx); last=std::max(last,dx);
+                }
+            }
+        }
+        if (blank>.18*n || dark<.20*n || ink<=.012*n || ink>=.36*n ||
+            last-first<=.024*h || std::abs(last+first)>=.048*h) return {};
+        seeded.visible[i]=true;
+        ++missing;
+    }
+    if (missing!=1) return {};
+    seeded.row.count=count;
+    seeded.row.y=cy;
+    return seeded;
+}
+
 void recoverTitles(OcrEngine const& engine, Buffer const& image, int w, int h,
                    std::vector<TextBox>& lines, ULONGLONG deadline, Panels panels) {
     if (h<1500 || w<h*1.5 || w>h*2.5 || GetTickCount64()+600>=deadline) return;
     if (!panels.row.count) {
         auto three=findTitles(image,w,h,3), four=findTitles(image,w,h,4);
-        if (bool(three.count)==bool(four.count)) return;
-        panels.row=three.count ? three : four;
-        panels.visible.fill(true);
+        if (bool(three.count)!=bool(four.count)) {
+            panels.row=three.count ? three : four;
+            panels.visible.fill(true);
+        } else if (!three.count && !four.count) {
+            auto s3=seededRow(image,w,h,lines,3), s4=seededRow(image,w,h,lines,4);
+            if (bool(s3.row.count)==bool(s4.row.count)) return;
+            panels=s3.row.count ? s3 : s4;
+        } else return;
     }
     auto const& row=panels.row;
     auto budget=std::min(deadline,GetTickCount64()+350);
@@ -804,7 +861,7 @@ Panels panelLayout(Buffer const& image,int w,int h,int count,bool dim=false) {
                 int n=0,x=cx+sign*d;
                 for (int y=int(.26*h);y<.56*h;y+=h/80) {
                     int inner=lum(x-sign*(h/100),y);
-                    if (inner<52 && lum(x,y)-inner>36) ++n;
+                    if (inner<64 && lum(x,y)-inner>32) ++n;
                 }
                 best=std::max(best,n);
             }
@@ -844,7 +901,7 @@ Panels panelLayout(Buffer const& image,int w,int h,int count,bool dim=false) {
             if (dark<.50*n || blank>.18*n) {
                 // A hover glow or roll effect may brighten one column while borders
                 // remain intact. Allow at most one brightened column.
-                if (!dim && strong>=2*count-2 && blank<=.18*n && dark>.20*n && ++brightened<=1) {
+                if (strong>=count && supported>=count && blank<=.18*n && dark>.20*n && ++brightened<=1) {
                     if (ink>.015*n && ink<.36*n && last-first>.026*h && std::abs(last+first)<.045*h) {
                         visible[i]=true; ++present; score+=ink;
                     }

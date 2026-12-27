@@ -210,14 +210,20 @@ namespace HexDesk
             }).ToArray();
             foreach (var slot in slots) slot.PanelX = slot.X;
             bool skippedBody = false;
+            int shopHits = 0;
+            var seenShop = new HashSet<string>();
             foreach (var l in f.Lines)
             {
                 if (!Valid(l, f)) return null;
                 string key = Normalize(l.Text);
                 if (key.Length == 0) continue;
-                if (key.Contains("商店") || key.Contains("备战席") || key.Contains("选择英雄") ||
+                if (key == "装备商店" || key == "商店" || key == "物品商店" ||
+                    key.Contains("备战席") || key.Contains("选择英雄") ||
                     key.Contains("锁定英雄") || key.Contains("再来一局") || key.Contains("游戏结束") ||
-                    key == "购买" || key == "出售" || key == "撤销" || key.StartsWith("已选")) return null;
+                    key.StartsWith("已选")) return null;
+                if ((key == "道具商店" || key == "推荐装备" || key == "所有装备" || key == "购买" ||
+                     key == "出售" || key == "撤销" || key == "可合成" || key == "合成所需") &&
+                    seenShop.Add(key) && ++shopHits >= 2) return null;
                 double y = CenterY(l), x = CenterX(l);
                 var slot = slots.FirstOrDefault(c => Math.Abs(c.X - x) <= .035 * h);
                 if (slot == null || y < .36 * h || y > .47 * h || l.Height < .011 * h ||

@@ -629,13 +629,29 @@ namespace HexDesk
 
         // This path is deliberately stricter than Analyze. The caller must
         // independently verify window identity, pixel size, age and foreground.
-        private static readonly string[] PartialConflicts = {
-            "商店", "购买", "出售", "撤销", "推荐装备", "所有装备", "全部物品", "所有物品", "装备方案",
-            "配装方案", "可合成", "装备以合成", "常规配装", "装备不可用", "物品套装", "合成所需",
-            "选择英雄", "选择你的英雄", "英雄选择", "锁定英雄", "点击锁定", "备战席", "交换英雄",
-            "重新随机", "待选英雄", "正在选用", "对手", "已选", "已获得", "已拥有", "已有", "我的海克斯",
-            "我的强化符文", "结算", "再来一局", "游戏结束"
+        private static readonly string[] ShopHeaders = { "装备商店", "商店", "物品商店" };
+        private static readonly string[] ShopControls = {
+            "道具商店", "推荐装备", "所有装备", "全部物品", "所有物品", "装备方案",
+            "配装方案", "可合成为", "选择一件装备以合成", "常规配装", "装备不可用",
+            "物品套装", "购买", "出售", "撤销", "可合成", "合成所需", "装备以合成"
         };
+        private static readonly string[] PartialConflicts = {
+            "选择英雄", "选择你的英雄", "英雄选择", "锁定英雄", "点击锁定", "备战席", "交换英雄",
+            "重新随机", "待选英雄", "正在选用", "对手", "结算", "再来一局", "游戏结束"
+        };
+
+        private static bool HasShopSignal(IEnumerable<string> tokens)
+        {
+            var matched = new HashSet<string>();
+            foreach (string text in tokens)
+            {
+                if (ShopHeaders.Contains(text)) return true;
+                foreach (string word in ShopControls)
+                    if (text.Contains(word)) matched.Add(word);
+                if (matched.Count >= 2) return true;
+            }
+            return false;
+        }
 
         // A short-lived refresh hint is meaningful only on a continuing offer.
         // The caller separately verifies the same foreground client and bounds.
@@ -644,6 +660,7 @@ namespace HexDesk
             if (frame==null || !string.IsNullOrEmpty(frame.Error) || frame.Bench==null || frame.Bench.Count!=0 ||
                 frame.Width<320 || frame.Width>32768 || frame.Height<180 || frame.Height>32768 ||
                 frame.Lines==null || frame.Lines.Count>1024 || frame.CardText==null || frame.CardText.Count>256) return false;
+            var shopControls = new HashSet<string>();
             foreach (var line in frame.Lines.Concat(frame.CardText))
             {
                 if (line==null || line.Text==null || line.Text.Length>256 || line.X<0 || line.Y<0 ||
@@ -651,12 +668,17 @@ namespace HexDesk
                 string text;
                 try { text=Key(line.Text); }
                 catch(ArgumentException) { return false; }
+                if (ShopHeaders.Contains(text)) return false;
+                foreach (string word in ShopControls)
+                    if (text.Contains(word)) shopControls.Add(word);
+                if (shopControls.Count>=2) return false;
                 if (text=="胜利" || text=="失败" || text=="继续" || text=="退出游戏" ||
                     text.Contains("接受对局") || text.Contains("寻找对局") || text.Contains("计分板") ||
                     text.Contains("记分板") || text.Contains("组队大厅") || text.Contains("开始游戏") ||
                     text.Contains("模拟卡面") || text.Contains("进入队列") || text.Contains("房间设置") ||
                     text.Contains("准备就绪") || text.Contains("对战面板") ||
-                    PartialConflicts.Any(t=>text.Contains(t) && !(allowOwned && IsOwned(t)))) return false;
+                    (!allowOwned && IsOwned(text)) ||
+                    PartialConflicts.Any(text.Contains)) return false;
             }
             return true;
         }
@@ -747,7 +769,7 @@ namespace HexDesk
                 }
                 if(f.Lines.Any(l=>lex.Heroes.ContainsKey(Key(l.Text))))return null;
                 var boxes=Boxes(f,lex);
-                if(PracticeSurface(boxes))return null;
+                if(PracticeSurface(boxes) || HasShopSignal(boxes.Select(b=>b.Token)))return null;
                 var slots=new Hit[n];
                 var blocked=new bool[n];
                 bool same=false;

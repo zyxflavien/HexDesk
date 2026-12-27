@@ -33,6 +33,7 @@ namespace HexDesk
         private int interval=2500;
         private volatile int generation;
         private long next, expires, pending;
+        private int offerProbes;
         private Rectangle lastBounds;
         private readonly CardContinuity continuity=new CardContinuity();
         private Rectangle readingArea;
@@ -711,7 +712,7 @@ namespace HexDesk
         }
         private void CancelScan()
         {
-            ClearPortraitIssue();ForgetEvidence();BreakHud();hudNote=hudDetails="";
+            ClearPortraitIssue();ForgetEvidence();BreakHud();hudNote=hudDetails="";offerProbes=0;
             generation++;
             pending=0; lastApplied="";
             HideOverlay();
@@ -1649,6 +1650,7 @@ namespace HexDesk
                         overlay.Present(currentBounds,presentation,unknown?0:query.Hero.Id,query.Round,query.Owned);
                     }
                     long now=clock.ElapsedMilliseconds;
+                    offerProbes=0;
                     if (automatic && cards && overlay.Visible)
                     {
                         expires=continuity.Confirm(selected,currentBounds,f,scene,now);
@@ -1756,7 +1758,21 @@ namespace HexDesk
             }
             HideOverlay();
             if (automatic) lastResult+="  ·  自动监测仍开启";
-            return quick?CardContinuity.RetryMs:interval;
+            if (quick) { offerProbes=0; return CardContinuity.RetryMs; }
+            if (front && frame!=null && selected.MatchClient &&
+                (scene==null || CardContinuity.Ambiguous(scene)) && VisionService.SafeRefresh(frame))
+            {
+                var scores=CardFusion.Metrics(frame,false);
+                bool partialTitles=scores!=null && scores.Count(v=>v>=.5)>=2;
+                bool offerCue=partialTitles || frame.HudState==InventoryState.Offer;
+                if (offerCue)
+                {
+                    if (partialTitles && ++offerProbes<=3) return CardContinuity.RetryMs;
+                    return CardContinuity.PollMs;
+                }
+            }
+            offerProbes=0;
+            return interval;
         }
         private void StartMonitoringUI()
         {
