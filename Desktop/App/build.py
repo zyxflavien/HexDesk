@@ -39,7 +39,10 @@ def install_skills():
         pass
     if hashlib.sha256(data).hexdigest().upper() != SKILL_SHA256:
         target.unlink(missing_ok=True)
-        print("未找到可用的技能模板，仍可使用头像识别和手选英雄。")
+        try:
+            print("未找到可用的技能模板，仍可使用头像识别和手选英雄。")
+        except UnicodeEncodeError:
+            print("Skill templates not found; portrait recognition and manual hero selection remain available.")
         return
 
     pending = None
