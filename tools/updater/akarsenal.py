@@ -3,11 +3,6 @@ import json
 import re
 import struct
 from collections import Counter
-from pathlib import Path
-
-HERE = Path(__file__).resolve().parent
-CACHE = HERE.parents[1] / "cache"
-OUTPUT = HERE / "assets"
 
 
 def check(ok, context):
@@ -71,17 +66,10 @@ def compact(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def build(output=OUTPUT):
-    meta = json.loads((CACHE / "snapshot.json").read_bytes())
-    check(re.fullmatch("[0-9a-f]{64}", meta["version"]), "invalid version")
-    root = CACHE / meta["version"]
-
-    def read(name):
-        return json.loads((root / (str(name) + ".json")).read_bytes())
-
-    riot = read("item-riot")
+def build(meta, root, heroes, augments, items, pages, output):
+    riot = json.loads((root / "item-riot.json").read_bytes())
     sheets, gear, cards = {}, {}, {}
-    for e in read("items"):
+    for e in items.values():
         key, name = number(e["id"]), text(e["name"])
         check(key not in gear, "duplicate gear")
         record = dict(Id=key, Name=name, Sprite=-1, X=0, Y=0, Description="")
@@ -90,6 +78,8 @@ def build(output=OUTPUT):
             clean = re.sub("<br */?>", "\n", item["description"], flags=re.I)
             clean = re.sub("<[^>]+>", "", clean)
             record["Description"] = text(re.sub(r"\n{3,}", "\n\n", clean))
+            if e.get("useCurrentDescription"):
+                record["Description"] = text(e["description"])
             image = item["image"]
             sprite = image["sprite"]
             check(re.fullmatch(r"item\d{1,2}\.png", sprite), "invalid image file")
@@ -105,16 +95,16 @@ def build(output=OUTPUT):
                 record.update(Sprite=int(sprite[4:-4]), X=x, Y=y)
         gear[key] = record
 
-    for a in read("augments"):
+    for a in augments.values():
         key = number(a["id"])
         check(key not in cards, "duplicate augment")
         cards[key] = dict(Id=key, Description=text(a["description"]))
     catalog = dict(Patch=text(meta["patch"]), Date=text(meta["date"]), Riot=text(riot["version"]),
                    Equipment=list(gear.values()), Effects=list(cards.values()))
     lines, totals, seen = [compact(catalog)], Counter(), set()
-    for h in read("heroes"):
+    for h in heroes.values():
         hero = number(h["id"])
-        data = read(hero)
+        data = pages[hero]
         check(data["id"] == hero and hero not in seen, "inconsistent hero")
         seen.add(hero)
         p = page(data, gear, cards)
@@ -129,9 +119,4 @@ def build(output=OUTPUT):
     for name, raw in sheets.items():
         (output / name).write_bytes(raw)
     (output / "arsenal.dat").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
-    print("Arsenal", meta["patch"], meta["date"], len(seen), "heroes", len(cards), "effects",
-          len(gear), "items", sum(v["Sprite"] >= 0 for v in gear.values()), "icons", dict(totals))
-
-
-if __name__ == "__main__":
-    build()
+    return totals

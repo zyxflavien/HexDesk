@@ -48,8 +48,8 @@ namespace HexDesk
             }
             else
             {
-                g.Clear(hot?Hot:Active && !Primary?Selected:Night);
-                var tone=Active?Mint:hot?Ink.Text:Soft;
+                g.Clear(!Enabled?Ink.Panel:hot?Hot:Active && !Primary?Selected:Night);
+                var tone=!Enabled?C(0x788CA7):Active?Mint:hot?Ink.Text:Soft;
                 if(Gear)
                 {
                     int cx=D(20);
@@ -114,10 +114,12 @@ namespace HexDesk
                 bool prior=matchEnded || waiting || managedStage==1;
                 bool identified=!prior && query.Confirmed;
                 var compared=prior?Array.Empty<int>():!identified && liveStage=="选卡"?provisional:query.Compared;
-                string key=stage+"|"+DraftStatus+"|"+HomeInventory+"|"+PortraitHelp+"|"+identified+"|"+prior+"|"+query.Hero.Id+"|"+query.Round+"|"+IsPaused+"|"+
+                bool offerPane=liveStage!="选人" && !(inFront && liveStage=="选卡");
+                string key=offers.Revision+"|"+offerPane+"|"+stage+"|"+DraftStatus+"|"+HomeInventory+"|"+PortraitHelp+"|"+identified+"|"+prior+"|"+query.Hero.Id+"|"+query.Round+"|"+IsPaused+"|"+
                     planKey+"|"+string.Join(",",compared)+"|"+string.Join(",",seen)+"|"+string.Join(",",query.Owned);
                 if(lastHome!=key)
                 {
+                    home.Offers(offerPane?offers.Rows:Array.Empty<int[]>(),offerPane?offers.Verified:Array.Empty<bool>(),query.Owned);
                     home.Present(identified?query.Hero:null,identified,stage,prior?0:query.Round,prior?Array.Empty<int>():query.Owned,
                         compared,identified?plan:null,seen,IsPaused,PortraitHelp,HomeInventory,DraftStatus);
                     lastHome=key;
@@ -127,7 +129,7 @@ namespace HexDesk
             prefStatus.Text=IsPaused?"已暂停":stage;
             prefStatus.ForeColor=IsPaused?Gold:Mint;
             prefHint.Text=waiting?"等待下一局，当前没有采集画面。":target==null?
-                (discover?"切回英雄联盟即可，选人和进入对局会自动接上。":discoveryEnabled?"自动切换已暂停，恢复后会重新寻找游戏。":"打开全自动，或在高级设置中手动指定窗口。"):
+                (discover?"切回英雄联盟即可，选人和进入对局会自动接上。":discoveryEnabled?"自动切换已暂停，恢复后会重新寻找游戏。":"打开全自动，或在「识别与排障」中手动连接。"):
                 !automatic?"已暂停识别，保留当前窗口和本局记录。":managedStage==1?"已接上选人客户端。进入游戏后会自动切换。":
                 managedStage==2?"已接上对局。切到其他应用时暂停识别。":"当前使用手动指定的窗口，助手不会主动更换。";
             pauseButton.Text=IsPaused?"恢复识别":"暂停识别";
@@ -224,12 +226,16 @@ namespace HexDesk
                 int n=i;
                 nav[i]=Add(this,new ShellButton(names[i],()=>SwitchPage(sections[n][0])){Primary=i!=3,Gear=i==3});
             }
-            string[] titles={"本局卡片","本局出装","选人与记录","对局工具","常用设置","装备图鉴","按轮补记","本局概览","查海克斯","时间线","英雄与海克斯","出装试配","高级设置"};
+            string[] titles={"本局卡片","本局出装","选人与记录","对局工具","常用设置","装备图鉴","按轮补记","本局概览","查海克斯","时间线","英雄与海克斯","出装试配","识别与排障"};
             foreach(int n in sections.SelectMany(x=>x))
                 sub[n]=Add(this,new ShellButton(titles[n],()=>SwitchPage(n)));
             home.Navigate+=n=>{
                 if(n==0 && !query.Confirmed)CorrectSelf();
                 else SwitchPage(n);
+            };
+            home.MarkChoice+=(batch,id,wasHeld)=>{
+                if(page!=7 || !offers.Contains(batch,id) || query.Owned.Contains(id)!=wasHeld)return;
+                query.ToggleOwned(id);
             };
             home.TogglePause+=PauseFromHome;
             explorer.HeroRequested+=BrowseHero;
@@ -253,7 +259,7 @@ namespace HexDesk
                     g.DrawLines(p,new[]{new Point(D(23),D(32)),new Point(D(33),D(27)),new Point(D(41),D(32)),new Point(D(51),D(26))});
                 }
                 Fill(g,Gold,new Rectangle(D(35),D(19),D(5),D(5)));
-                Write(g,"2.0.5",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
+                Write(g,"2.1.1",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
             };
         }
         private void SetUpPreferences()
@@ -273,47 +279,51 @@ namespace HexDesk
             pauseButton=Btn(active,"暂停识别",PauseFromHome);Put(pauseButton,597,22,139,44);
             pauseButton.BackColor=Selected;pauseButton.ForeColor=Mint;
             var rows=Add(preferences,new Canvas());
-            Put(rows,0,157,760,272);
+            Put(rows,0,157,760,305);
             rows.Paint+=(s,e)=>{
-                for(int i=1;i<=3;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(68*i),rows.Width-D(48),Math.Max(1,D(1))));
+                for(int i=1;i<=4;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(61*i),rows.Width-D(48),Math.Max(1,D(1))));
             };
-            string[] name={"全自动","实时日志","隐藏捕获黄框","界面大小"};
-            string[] desc={"自动寻找选人和对局窗口。关闭后，重启也保持关闭。","","","只调整助手窗口，不改变游戏和浮窗。"};
-            for(int i=0;i<4;i++)
+            string[] name={"全自动","实时日志","隐藏捕获黄框","自动更新数据","界面大小"};
+            string[] desc={"自动连接选人和对局窗口，重启后保留开关。","","","","只调整助手窗口，不改变游戏和浮窗。"};
+            for(int i=0;i<5;i++)
             {
-                int top=i*68;
-                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+4,320,30);
+                int top=i*61;
+                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+3,320,29);
                 var hint=Caption(rows,desc[i],Soft,13);
-                Put(hint,24,top+33,i==3?425:575,29);
+                Put(hint,24,top+30,i==4?425:575,28);
                 if(i==2)borderHint=hint;
                 if(i==1)logHint=hint;
+                if(i==3)autoHint=hint;
             }
-            Add(rows,discoveryButton);Put(discoveryButton,618,12,121,44);
-            Add(rows,logSwitch);Put(logSwitch,618,80,121,44);
+            Add(rows,discoveryButton);Put(discoveryButton,618,8,121,44);
+            Add(rows,logSwitch);Put(logSwitch,618,69,121,44);
             borderSwitch=new ShellButton("隐藏捕获黄框 · 关",ToggleBorder){Toggle=()=>borderState==1};
             borderSwitch.AccessibleName="隐藏捕获黄框";
-            Add(rows,borderSwitch);Put(borderSwitch,618,148,121,44);
+            Add(rows,borderSwitch);Put(borderSwitch,618,130,121,44);
             ApplyBorder(0);
+            autoData=Add(rows,new ShellButton("自动更新数据",ToggleAutoData){Toggle=()=>AkStore.AutoEnabled,AccessibleName="自动更新数据"});
+            Put(autoData,618,191,121,44);
             for(int i=0;i<zoom.Length;i++)
             {
                 Add(rows,zoom[i]);
-                Put(zoom[i],504+i*78,219,75,39);
+                Put(zoom[i],504+i*78,255,75,39);
             }
-            advancedButton=Btn(preferences,"高级设置   ›",()=>SwitchPage(12));
-            Put(advancedButton,597,439,163,42);advancedButton.ForeColor=Mint;
-            LabelAt("需要指定窗口、纠正英雄或检查识别情况？",5,439,560,42,Soft,14,false);
+            advancedButton=Btn(preferences,"识别与排障   ›",()=>SwitchPage(12));
+            Put(advancedButton,597,476,163,42);advancedButton.ForeColor=Mint;
+            LabelAt("浮窗、快捷记卡、手动连接和日志目录",4,476,560,42,Soft,14,false);
             FitPreferences();
         }
         private void FitPreferences()
         {
-            Put(preferences,(Units(basic.Width)-760)/2,Math.Max(0,(Units(basic.Height)-490)/2),760,490);
+            Put(preferences,(Units(basic.Width)-760)/2,Math.Max(0,(Units(basic.Height)-520)/2),760,520);
         }
         private void PlaceShell(int w,int h)
         {
             Put(brand,65,6,96,46);
-            for(int i=0;i<3;i++)Put(nav[i],242+112*i,0,105,58);
+            for(int i=0;i<3;i++)Put(nav[i],237+106*i,0,105,58);
+            Put(quickAll,w-388,10,64,38);Put(quickHigh,w-322,10,64,38);
             Put(state,w-252,12,135,34);Put(nav[3],w-108,10,88,38);
-            bool subpage=page!=7 && page!=4;
+            bool subpage=page!=7 && page!=4 && page!=12;
             int y=subpage?104:70;
             foreach(var pair in sub)
             {
@@ -331,10 +341,14 @@ namespace HexDesk
             }
             Put(status,20,h-33,w-(landing?582:335),30);Put(snapshot,w-301,h-33,280,30);
             FitPreferences();
+            Put(settings.Controls[0],(Units(settings.Width)-760)/2,Math.Max(0,(Units(settings.Height)-508)/2),760,508);
+            Put(dataBox,w-414,h-247,393,208);
         }
         private void Navigate(int index)
         {
             if(index<0 || index>=pages.Length)return;
+            CloseData(false);
+            if(page==12 && index!=12 && manualRow.Visible)ToggleConnection();
             if(index!=0)query.EndCorrection();
             page=index;
             section=Array.FindIndex(sections,a=>a.Contains(index));

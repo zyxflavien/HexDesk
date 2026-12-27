@@ -21,6 +21,7 @@ namespace HexDesk
         internal int[] Owned { get { return owned.ToArray(); } }
         internal int[] Compared { get { return cards.ToArray(); } }
         internal event Action Changed;
+        internal Func<int,int> WaveOf;
         internal event Action<int> RoundChosen;
         internal event Action MatchReset;
         internal event Action<int,int> PickNoted;
@@ -222,6 +223,15 @@ namespace HexDesk
         {
             return (hay??"").IndexOf(needle,StringComparison.OrdinalIgnoreCase)>=0;
         }
+        internal void RefreshRank()
+        {
+            Hero=Book.Heroes.First(x=>x.Id==Hero.Id);
+            FilterHeroes();
+            stats=Book.Stats(Hero.Id,Round,Owned);
+            FilterRows();
+            Redraw(false);
+        }
+
         private void FilterHeroes()
         {
             string key=find.Text.Trim();
@@ -297,6 +307,12 @@ namespace HexDesk
             else if (names.ContainsKey(id)) cards.Add(id);
             Redraw(false);
         }
+        private void InsertHeld(int id)
+        {
+            int wave=WaveOf==null?-1:WaveOf(id);
+            int next=wave<0?-1:owned.FindIndex(other=>WaveOf(other)>wave);
+            if(next<0)owned.Add(id);else owned.Insert(next,id);
+        }
         internal void ToggleOwned(int id,int sourceRound=-1)
         {
             bool removed=owned.Remove(id);
@@ -304,7 +320,7 @@ namespace HexDesk
             {
                 if (owned.Count>=Book.MaxOwned) { Notice?.Invoke("已选达到六张，请先撤销误记。"); return; }
                 if (!names.ContainsKey(id)) return;
-                dismissed.Remove(id);owned.Add(id); cards.Remove(id);
+                dismissed.Remove(id);InsertHeld(id); cards.Remove(id);
             }
             else { recognized.Remove(id); dismissed.Add(id); }
             PickNoted?.Invoke(id,removed?-2:sourceRound);
@@ -339,7 +355,7 @@ namespace HexDesk
             if(fresh.Length==0 || before+fresh.Length>Book.MaxOwned) return 0;
             foreach(int id in fresh)
             {
-                owned.Add(id);recognized.Add(id);cards.Remove(id);PickNoted?.Invoke(id,-1);
+                InsertHeld(id);recognized.Add(id);cards.Remove(id);PickNoted?.Invoke(id,-1);
             }
             Reload();
             return owned.Count-before;
@@ -414,7 +430,7 @@ namespace HexDesk
             {
                 var source=Book.Builds(Hero.Id,Owned).Where(p=>Has(p.Name+" "+p.Items,key));
                 routes=Sort(source,x=>x.Win,x=>x.Pick,x=>x.Count);
-                caption.Text=routes.Count+" 条   ·   搭配为单件关联，三件套按类别统计选取率    |    点击查看装备";
+                caption.Text=routes.Count+" 条   ·   成型路线按类别统计，已选只影响推荐顺序    |    点击查看装备";
                 rows.RefreshRows(routes.Count);
             }
         }

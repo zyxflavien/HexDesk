@@ -8,6 +8,331 @@ using static HexDesk.Ink;
 
 namespace HexDesk
 {
+    // A wave is one continuous offer, not the estimated game round.
+    // Keep a display snapshot separate from the narrower evidence set.
+    internal sealed class OfferHistory
+    {
+        private sealed class Wave
+        {
+            internal int[] Ids;
+            internal bool Trusted;
+            internal int Resolved,BeforeCount;
+            internal int Catchup;
+            internal bool Measured,Corrected;
+            internal int Checks;
+            internal readonly HashSet<int> SeenFamilies=new HashSet<int>();
+            internal HashSet<int> Before;
+            internal readonly HashSet<int> Once=new HashSet<int>(),Twice=new HashSet<int>();
+        }
+        private readonly List<Wave> waves=new List<Wave>();
+        private bool open,unclearTail,softEnd,playGap;
+        private int[] pending;
+        private long pendingAt;
+        private const long RerollGraceMs=5000;
+        private readonly HashSet<int> seen=new HashSet<int>(),stable=new HashSet<int>();
+        private int lastCount=-1,stableCount;
+        private bool measured;
+        private int obscured;
+        internal bool Recovering => obscured>0;
+        private int repeats,quiet;
+        private long last;
+        internal int Revision {get; private set;}
+        internal int[][] Rows => waves.Select(x=>x.Ids.ToArray()).ToArray();
+        internal bool[] Verified => waves.Select(x=>x.Trusted).ToArray();
+        internal bool HasTwins(int[] held)=>waves.Any(row=>!row.Ids.Any(held.Contains) &&
+            row.Ids.Select(CardFusion.IconFamily).Distinct().Count()!=row.Ids.Length);
+        // An unreadable final reroll may have introduced a twin of any old icon.
+        // Do not let an older wave win by elimination while this is unresolved.
+        internal int[] Offered
+        {
+            get
+            {
+                if(pending!=null || unclearTail || waves.Count==0 || !waves.Last().Trusted)return Array.Empty<int>();
+                // A weak row can veto its icon family, never nominate an ID.
+                var veto=new HashSet<int>(waves.Where(x=>!x.Trusted).SelectMany(x=>x.Ids)
+                    .Select(CardFusion.IconFamily));
+                var hints=waves.Where(x=>x.Trusted).SelectMany(x=>x.Ids).Distinct()
+                    .Where(id=>veto.Count==0 || !veto.Contains(CardFusion.IconFamily(id))).ToArray();
+                if(waves.Count<2)return hints;
+                // Only remove an older, uniquely attributable alternative when
+                // exactly one distinct later ID competes for the same icon.
+                var exclude=new HashSet<int>();
+                foreach(var family in hints.GroupBy(CardFusion.IconFamily))
+                {
+                    if(family.Count()!=2)continue;
+                    int a=Order(family.First()),b=Order(family.Last());
+                    if(a<0 || b<0 || a==b)continue;
+                    int index=Math.Min(a,b),old=a<b?family.First():family.Last();
+                    int resolved=waves[index].Resolved;
+                    var prior=waves[index];
+                    if(resolved!=0 && resolved!=old && Order(resolved)==index && !prior.SeenFamilies.Contains(family.Key))
+                        exclude.Add(old);
+                    // A previous offer is not an owned icon. A different
+                    // single observed candidate plus repeated slot counts
+                    // may open a comparison for one *new* slot, never a grant.
+                    else if(Math.Max(a,b)==waves.Count-1 && !prior.Corrected &&
+                        prior.Checks>=3 && prior.Once.Count==1 && !prior.Once.Contains(old) &&
+                        !prior.SeenFamilies.Contains(family.Key) && prior.Catchup==0 &&
+                        waves.Last().Measured && waves.Last().BeforeCount>prior.BeforeCount)
+                        exclude.Add(old);
+                }
+                return hints.Where(id=>!exclude.Contains(id)).ToArray();
+            }
+        }
+        // The entire history is a conflict check only. Build a disjoint set
+        // per still-open wave, then share a single pixel pass across the sets.
+        internal int[] Scope(int[] held,Func<int,bool> ignored)
+        {
+            var occupied=new HashSet<int>(held.Select(CardFusion.IconFamily));
+            var hints=new List<int>();
+            foreach(var group in Offered.GroupBy(CardFusion.IconFamily))
+            {
+                if(occupied.Contains(group.Key) || group.Count()!=1)continue;
+                int id=group.First(),index=Order(id);
+                if(index<0)continue;
+                Wave row=waves[index];
+                if(row.Ids.Any(x=>held.Contains(x) || ignored(x)) ||
+                    (row.Before!=null && row.Before.Contains(group.Key)))continue;
+                // Old offers cannot claim newly seen icons. A previous wave
+                // needs its own two earlier matches or a consecutive fast deal.
+                if(index!=waves.Count-1 && row.Catchup==0 && !row.Twice.Contains(id))continue;
+                hints.Add(id);
+            }
+            return hints.ToArray();
+        }
+        // A geometry-only frame is neither positive evidence nor a reroll.
+        // Do not lose a verified row across the fade into combat or shop.
+        internal void LayoutOnly(int columns,long now,ScanFrame frame=null)
+        {
+            if(waves.Count!=0 && (open || softEnd) && pending==null && !unclearTail &&
+                now>=last && (now-last<=30000 || waves.Last().Once.Count>0 && now-last<=90000))
+            {
+                var row=waves.Last();
+                if(row.Trusted && columns==row.Ids.Length &&
+                    (frame==null || !CardFusion.ContradictsRow(frame,row.Ids)))
+                {
+                    obscured=Math.Min(8,obscured+1);
+                    playGap=false;
+                    return;
+                }
+            }
+            Unclear(true);
+        }
+
+        private HudFilter Explain(int id,int[] held,Func<int,bool> ignored,HashSet<int> permitted)
+        {
+            if(ignored(id))return HudFilter.Undone;
+            if(held.Contains(id))return HudFilter.Held;
+            if(waves.Count==0 && !unclearTail)return HudFilter.NoHistory;
+            if(unclearTail || pending!=null || !waves.Last().Trusted)return HudFilter.Unverified;
+            int index=Order(id);
+            if(index<0)return waves.Any(w=>w.Ids.Contains(id))?HudFilter.Repeated:HudFilter.Outside;
+            var row=waves[index];
+            if(!row.Trusted)return HudFilter.Unverified;
+            if(row.Ids.Any(x=>held.Contains(x) || ignored(x)))return HudFilter.Closed;
+            int family=CardFusion.IconFamily(id);
+            if(held.Any(x=>CardFusion.IconFamily(x)==family) || row.Before.Contains(family))
+                return HudFilter.Previous;
+            if(index!=waves.Count-1 && row.Catchup==0 && !row.Twice.Contains(id))
+                return HudFilter.OldBatch;
+            return permitted.Contains(id)?HudFilter.Vote:HudFilter.Shared;
+        }
+        internal int FilterImages(ScanFrame f,int[] held,Func<int,bool> ignored,long now=0)
+        {
+            int[] raw=f.HeldAugments;
+            int count=f.HudRaw;
+            if(count>=0 && count<=Book.MaxOwned && lastCount==count)
+            {
+                stableCount=Math.Max(stableCount,count);
+                measured=true;
+            }
+            lastCount=count;
+            foreach(int family in raw.Select(CardFusion.IconFamily).Distinct())
+                if(!seen.Add(family))stable.Add(family);
+            f.HudBeforeFilter=raw.ToArray();
+            if(Recovering && (now<last || now-last>90000))Unclear(true);
+            var permitted=new HashSet<int>(Scope(held,ignored));
+            f.HudFilters=raw.Select(id=>Explain(id,held,ignored,permitted)).ToArray();
+            if(waves.Count==0 && !unclearTail)return 0;
+            var current=waves.LastOrDefault();
+            if(current!=null && current.Trusted && pending==null && !unclearTail)
+            {
+                foreach(int key in raw)current.SeenFamilies.Add(CardFusion.IconFamily(key));
+                if(count==current.BeforeCount+1)current.Checks=Math.Min(3,current.Checks+1);
+            }
+            var accepted=new HashSet<int>(raw.Where(x=>held.Contains(x) || ignored(x)));
+            foreach(var batch in raw.Where(permitted.Contains).GroupBy(Order))
+            {
+                if(batch.Key<0 || batch.Count()!=1)
+                {
+                    foreach(int key in batch)f.HudFilters[Array.IndexOf(raw,key)]=HudFilter.Competing;
+                    continue;
+                }
+                var row=waves[batch.Key];
+                int id=batch.First();
+                if(count<=row.BeforeCount || count>Book.MaxOwned)
+                {
+                    f.HudFilters[Array.IndexOf(raw,id)]=HudFilter.Count;
+                    continue;
+                }
+                accepted.Add(id);
+            }
+            // The same physical icon must not fill two fast deals. Refuse
+            // an over-subscribed delta instead of picking an arbitrary order.
+            var fresh=accepted.Where(permitted.Contains).ToArray();
+            if(fresh.Length>0 && fresh.Length>count-fresh.Min(id=>waves[Order(id)].BeforeCount))
+                foreach(int id in fresh)
+                {
+                    accepted.Remove(id);
+                    f.HudFilters[Array.IndexOf(raw,id)]=HudFilter.Count;
+                }
+            foreach(int id in fresh.Where(accepted.Contains))
+            {
+                var row=waves[Order(id)];
+                if(!row.Once.Add(id))row.Twice.Add(id);
+            }
+            foreach(var row in waves)if(row.Catchup>0)row.Catchup--;
+            f.HeldAugments=raw.Where(accepted.Contains).ToArray();
+            return raw.Length-f.HeldAugments.Length;
+        }
+
+        // Called only on the same scan that added a new, non-assisted HUD
+        // identity after three clean images. Never infer a pick from a deal.
+        internal void ResolveImage(int id,int[] held,Func<int,bool> ignored=null)
+        {
+            if(pending!=null || unclearTail || waves.Count==0 || held.Length!=waves.Count ||
+                !held.Contains(id) || Order(id)!=waves.Count-1)return;
+            var row=waves.Last();
+            if(!row.Trusted || row.Ids.Count(held.Contains)!=1 || ignored!=null && row.Ids.Any(ignored))return;
+            foreach(int card in held)
+            {
+                int i=Order(card);
+                if(i<0 || !waves[i].Trusted || waves[i].Ids.Count(held.Contains)!=1)return;
+            }
+            row.Resolved=id;
+        }
+        internal void Revoke(int id,bool correction=true)
+        {
+            foreach(var row in waves)if(row.Ids.Contains(id))
+            {
+                row.Resolved=0;
+                if(correction)row.Corrected=true;
+            }
+        }
+        internal int Order(int id)
+        {
+            int rank=-1;
+            for(int i=0;i<waves.Count;i++)
+                if(waves[i].Ids.Contains(id))
+                {
+                    if(rank>=0)return -1;
+                    rank=i;
+                }
+            return rank;
+        }
+        internal bool Contains(int group,int id) => group>=0 && group<waves.Count && waves[group].Ids.Contains(id);
+        internal void Reset()
+        {
+            waves.Clear();seen.Clear();stable.Clear();lastCount=-1;stableCount=obscured=0;measured=false;
+            pending=null;playGap=softEnd=open=unclearTail=false;repeats=quiet=0;last=0;Revision++;
+        }
+        internal void Unbind()
+        {
+            foreach(var row in waves){row.Trusted=false;row.Resolved=0;row.Catchup=0;row.Once.Clear();row.Twice.Clear();}
+            seen.Clear();stable.Clear();lastCount=-1;stableCount=obscured=0;measured=false;
+            pending=null;playGap=softEnd=open=unclearTail=false;repeats=quiet=0;last=0;Revision++;
+        }
+        internal Action Save()
+        {
+            var former=Rows;
+            return ()=>{
+                // Prior process evidence cannot disambiguate a live icon.
+                waves.InsertRange(0,former.Select(ids=>new Wave{Ids=ids}));
+                if(waves.Count>32)waves.RemoveRange(0,waves.Count-32);
+                Revision++;
+            };
+        }
+        internal void Unclear(bool possibleDeal=false)
+        {
+            if(Recovering)possibleDeal=true;
+            obscured=0;pending=null;playGap=false;
+            if(possibleDeal)unclearTail=true;
+            if(!open)return;
+            quiet=repeats=0;
+            if(waves.Last().Trusted){waves.Last().Trusted=false;waves.Last().Resolved=0;Revision++;}
+        }
+        internal void Battle(bool shop,bool combat=true)
+        {
+            if(pending!=null)Unclear(true);
+            if(shop)playGap=false;
+            else if(combat && (open || softEnd))playGap=true;
+            // Two combat-like frames can fit inside a single reroll animation.
+            // A shop is a hard boundary even after a short gap.
+            if(shop){open=softEnd=false;repeats=quiet=0;return;}
+            if(open && ++quiet>=2){open=false;softEnd=true;repeats=quiet=0;}
+        }
+        internal void Full(int[] ids,long now,bool trusted)
+        {
+            if(ids==null || ids.Length<3 || ids.Length>4 || ids.Any(id=>id<=0) ||
+                ids.Distinct().Count()!=ids.Length){Unclear();return;}
+            obscured=0;
+            if(softEnd)
+            {
+                var prior=waves.Last();
+                bool aligned=prior.Ids.Length==ids.Length &&
+                    ids.Where((id,i)=>prior.Ids[i]==id).Count()>=2;
+                if(now-last<=RerollGraceMs || now-last<=12000 && aligned && prior.Resolved==0 &&
+                    (prior.Ids.SequenceEqual(ids) || !prior.Once.Any() && stableCount<=prior.BeforeCount))open=true;
+            }
+            softEnd=false;
+            if(open && now-last>18000)open=false;
+            // Short consecutive deals may share the same round. Require an
+            // intervening play frame, two disjoint stable rows and no weak tail.
+            // While checking the second row, keep the old one intact but freeze
+            // icon hints. One transient full read cannot create another batch.
+            bool split=false;
+            if(open && trusted && playGap && !unclearTail && waves.Last().Trusted &&
+                !waves.Last().Ids.Intersect(ids).Any())
+            {
+                if(pending==null || now-pendingAt>4500 || !pending.SequenceEqual(ids))
+                {
+                    pending=ids.ToArray();pendingAt=now;return;
+                }
+                split=true;
+            }
+            pending=null;playGap=false;
+            if(!open || split)
+            {
+                if(waves.Count==32)waves.RemoveAt(0);
+                if(waves.Count!=0)
+                {
+                    var previous=waves.Last();
+                    if(split && now-last<=RerollGraceMs+4500)previous.Catchup=4;
+                    else foreach(var row in waves)row.Catchup=0;
+                }
+                waves.Add(new Wave{Ids=ids.ToArray(),Before=new HashSet<int>(stable),
+                    BeforeCount=stableCount,Measured=measured});
+                open=true;repeats=split?1:0;Revision++;
+                if(split){last=pendingAt;quiet=0;}
+            }
+            unclearTail=false;
+            Wave current=waves.Last();
+            if(!current.Ids.SequenceEqual(ids))
+            {
+                current.Corrected=false;current.Checks=0;current.SeenFamilies.Clear();
+                current.Ids=ids.ToArray();current.Resolved=0;current.Once.Clear();current.Twice.Clear();
+                repeats=0;Revision++;
+            }
+            if(now-last>4500 || quiet>0 || !trusted)repeats=0;
+            if(trusted)repeats=Math.Min(5,repeats+1);
+            last=now;quiet=0;
+            if(current.Trusted!=(repeats>=2))
+            {
+                current.Trusted=repeats>=2;if(!current.Trusted)current.Resolved=0;Revision++;
+            }
+        }
+    }
+
     internal sealed partial class Desk : Form
     {
         private readonly QueryPane query=new QueryPane();
@@ -28,9 +353,11 @@ namespace HexDesk
         private bool presenting;
         private readonly Button recall,state;
         private readonly RoundLedger ledger;
+        private readonly OfferHistory offers=new OfferHistory();
         private IntPtr matchWindow;
         private bool matchEnded;
-        private readonly Label status,brand,snapshot;
+        private readonly Label status,brand;
+        private readonly ShellButton snapshot;
         private int page=-1;
         private int[] visibleHeroes=new int[0];
         private string benchNote="";
@@ -47,7 +374,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  2.0.5";
+            Text="海斗助手  2.1.1";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -56,7 +383,7 @@ namespace HexDesk
             var area=Screen.PrimaryScreen.WorkingArea;
             SuspendLayout();
             brand=Caption(this,"海斗助手",Ink.Text,20,true);
-            planData=new ArsenalData(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"arsenal"));
+            planData=new ArsenalData(RankData.Source);
             equipment=new GearPanel(planData);
             home=new LiveHome(planData);
             equipment.ToggleBought+=ToggleItem;
@@ -64,7 +391,7 @@ namespace HexDesk
             equipment.FocusChanged+=value=>{
                 if (!presenting && value>=0 && value<=4 && focus!=value) {focus=value;PlanChanged("已更新出装情境。");}
             };
-            libraryData=new ArsenalData(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"arsenal"));
+            libraryData=new ArsenalData(RankData.Source);
             libraryGear=new GearPanel(libraryData);
             ledger=new RoundLedger(query,()=>SwitchPage(1),()=>SwitchPage(0));
             pages=new Control[]{query,equipment,review,tools,basic,arsenal,ledger,home,explorer,timeline,library,libraryGear,settings};
@@ -74,8 +401,7 @@ namespace HexDesk
             recall.AccessibleName="按轮补记与随机模式额外卡";
             state=Btn(this,"离线模式",()=>SwitchPage(4));
             status=Caption(this,"",Soft,13);
-            snapshot=Caption(this,"公开快照   "+Book.Patch+"    /    "+Book.Date,Gold,13);
-            snapshot.TextAlign=ContentAlignment.MiddleRight;
+            snapshot=Add(this,new ShellButton("",ToggleData){AccessibleName="数据版本与更新",Active=true});
             string[] modes={"90%","自动","110%"};
             for(int i=0;i<zoom.Length;i++)
             {
@@ -87,9 +413,14 @@ namespace HexDesk
             query.RoundChosen+=ChooseRound;
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
+            query.PickNoted+=(id,r)=>{
+                offers.Revoke(id,!updatingFromScan || r==-2);
+                if(!updatingFromScan)BreakHud();
+            };
+            query.WaveOf=offers.Order;
             query.MatchReset+=()=>{
                 ForgetSkin();Note(LogEvent.Reset);
-                bought.Clear();mutedGear.Clear();hudOffers.Clear();BreakHud();hudNote=hudDetails="";restoreGrace=0;
+                bought.Clear();mutedGear.Clear();offers.Reset();BreakHud();hudNote=hudDetails="";restoreGrace=0;
                 focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
                 ClearPortraitIssue();portraitScans=0;portraitNote="";
                 matchWindow=target!=null && target.MatchClient?target.Handle:IntPtr.Zero;matchEnded=false;
@@ -103,27 +434,50 @@ namespace HexDesk
             };
 
 
+            discoveryButton=new ShellButton("全自动 · 关",ToggleDiscovery){Toggle=()=>discoveryEnabled,AccessibleName="全自动"};
+            logSwitch=new ShellButton("实时日志 · 关",ToggleLog){Toggle=()=>log!=null && log.State==LogState.On,AccessibleName="实时日志"};
+            settings.BackColor=Night;
             var box=Add(settings,new Canvas {BackColor=Night});
-            settings.SizeChanged+=(s,e)=>box.SetBounds((settings.Width-D(856))/2,Math.Max(0,(settings.Height-D(510))/2),D(856),D(510));
-            discoveryButton=new ShellButton("全自动 · 关",ToggleDiscovery){Toggle=()=>discoveryEnabled};
-            Put(Caption(box,"高级设置",Ink.Text,19,true),24,5,120,36);
-            discoveryButton.AccessibleName="全自动切换选人和对局窗口";
-            contextLabel=Caption(box,"",Gold,14,true);
-            contextLabel.TextAlign=ContentAlignment.MiddleRight;
-            Put(contextLabel,168,7,370,36);
-            logSwitch=new ShellButton("实时日志 · 关",ToggleLog){Toggle=()=>log!=null && log.State==LogState.On};
-            logSwitch.AccessibleName="实时日志";
-            Put(logOpen=Btn(box,"打开日志目录",OpenLogDirectory),701,7,129,34);
-            Put(selfSwitch=Btn(box,"自动认英雄",ToggleSelf),24,45,146,32);
-            Put(Btn(box,"手选或纠正",CorrectSelf),178,45,118,32);
-            Put(retrySelf=Btn(box,"重新识别",RetrySelf),304,45,103,32);
-            Put(selfHint=Caption(box,"",Mint,13),418,45,412,32);
-            targetLabel=Caption(box,"",Soft,14,true);
-            Put(targetLabel,24,79,806,25);
-            Put(Btn(box,"刷新列表",Pick),24,107,98,36);
-            Add(box,sources);
+            Put(Caption(box,"识别与排障",Ink.Text,24,true),2,0,180,44);
+            contextLabel=Caption(box,"",Soft,14);
+            Put(contextLabel,190,3,420,39);
+            Put(Btn(box,"‹   返回设置",()=>SwitchPage(4)),611,3,149,39);
+            var options=Add(box,new Canvas());
+            Put(options,0,58,760,248);
+            options.Paint+=(s,e)=>{
+                for(int i=1;i<4;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(62*i),options.Width-D(48),Math.Max(1,D(1))));
+            };
+            ShellButton Choice(int row,string title,Action click,Func<bool> enabled)
+            {
+                Put(Caption(options,title,Ink.Text,16,true),24,row*62+3,400,29);
+                var b=Add(options,new ShellButton(title+" · "+(enabled()?"开":"关"),click){Toggle=enabled,AccessibleName=title});
+                Put(b,618,row*62+9,121,44);
+                return b;
+            }
+            showOverlay=Choice(0,"游戏浮窗",ToggleOverlay,()=>show);
+            Put(Caption(options,"在选人、选卡和商店显示建议。关掉后仍会识别。",Soft,13),24,30,550,28);
+            selfSwitch=Choice(1,"自动认英雄",ToggleSelf,()=>autoSelf);
+            selfHint=Caption(options,"",Soft,13);
+            Put(selfHint,24,92,370,28);
+            Put(Btn(options,"手选或纠正",CorrectSelf),483,74,114,38);
+            Put(retrySelf=Btn(options,"重认",RetrySelf),399,74,74,38);
+            hudSwitch=Choice(2,"识别已选和装备",ToggleHud,()=>hudEnabled);
+            Put(hudHint=Caption(options,"",Soft,13),24,154,573,28);
+            pickSwitch=Choice(3,"快捷记卡",TogglePickKeys,()=>pickEnabled);
+            Put(Caption(options,"按 Ctrl + Shift + 1–4 记下对应位置的卡，助手会再次核对。",Soft,13),24,216,573,28);
+            var recovery=Add(box,new Canvas());
+            Put(recovery,0,319,760,126);
+            Put(Caption(recovery,"游戏连接",Ink.Text,16,true),24,8,207,31);
+            targetLabel=Caption(recovery,"",Soft,13);
+            Put(targetLabel,24,39,491,26);
+            manualButton=Btn(recovery,"手动连接   ⌄",ToggleConnection);
+            Put(manualButton,579,16,156,39);
+            manualRow=Add(recovery,new Canvas{Visible=false});
+            Put(manualRow,19,70,723,48);
+            Put(Btn(manualRow,"刷新列表",Pick),5,4,90,37);
+            Add(manualRow,sources);
             sources.DropDownStyle=ComboBoxStyle.DropDownList;
-            sources.AccessibleName="选择可见目标窗口";
+            sources.AccessibleName="选择游戏窗口";
             sources.Font=Face(15); sources.BackColor=Stroke; sources.ForeColor=Ink.Text; sources.FlatStyle=FlatStyle.Flat;
             sources.DrawMode=DrawMode.OwnerDrawFixed;
             sources.ItemHeight=D(26);
@@ -131,59 +485,24 @@ namespace HexDesk
                 DrawTarget(e.Graphics,e.Bounds,e.Index,(e.State & DrawItemState.Selected)!=0);
                 e.DrawFocusRectangle();
             };
-            Put(sources,132,110,402,32);
+            Put(sources,105,6,301,32);
             sources.DropDownWidth=D(530);
-            Put(Btn(box,"手动绑定",()=>BindSelected(false)),544,107,106,36);
-            var start=Btn(box,"绑定并开启自动",()=>BindSelected(true));
-            start.ForeColor=Night; start.BackColor=Mint;
-            start.FlatAppearance.MouseOverBackColor=Gold; start.FlatAppearance.MouseDownBackColor=Soft;
-            Put(start,660,107,170,36);
-            keyLabel=Caption(box,"",Soft,13);
-            Put(keyLabel,24,144,587,25);
-            Put(pickSwitch=Btn(box,"快捷记卡 · 关",TogglePickKeys),616,144,214,25);
-            pickSwitch.Font=Face(13,true);
-            Put(Btn(box,"识别一次",RequestOnce),24,171,148,34);
-            Put(autoButton=Btn(box,"开启自动",ToggleAuto),185,171,148,34);
-            Put(speed=Btn(box,"间隔 2.5 秒",Cycle),346,171,148,34);
-            Put(showOverlay=Btn(box,"浮窗  ·  开",ToggleOverlay),507,171,148,34);
-            Put(Btn(box,"停止并解绑",()=>Stop("已停止，热键已释放，本次诊断已清空。")),668,171,162,34);
-            Put(follow=Btn(box,"自动轮次",()=>SetFollow(true)),24,212,103,34);
-            Put(fixedRound=Btn(box,"手动固定",()=>SetFollow(false)),133,212,103,34);
-            for(int i=0;i<5;i++)
-            {
-                int round=i;
-                Put(roundButtons[i]=Btn(box,i==0?"全轮":"第 "+i+" 轮",()=>ChooseRound(round)),249+74*i,212,69,34);
-            }
-            Put(Caption(box,"点数字设起点或纠正轮次",Soft,13),630,212,200,34);
-            Put(roundHint=Caption(box,"",Gold,13),24,248,806,23);
-            resultLabel=Caption(box,"",Mint,14,true);
-            Put(resultLabel,24,271,806,40);
-            var diagnostics=Add(box,new Canvas { BackColor=Ink.Panel });
-            Put(diagnostics,24,314,806,123);
-            Put(Caption(diagnostics,"本次绑定",Ink.Text,15,true),14,4,125,28);
-            Put(lastRecognized=Caption(diagnostics,"",Ink.Text,13),126,4,382,28);
-            Put(logStatus=Caption(diagnostics,"计数解绑清空",Soft,13),510,4,140,28);
-            Put(matchButton=Btn(diagnostics,"查看匹配度",ToggleMatches),650,4,142,28);
-            Put(countLabel=Caption(diagnostics,"",Soft,13),14,32,776,26);
-            Put(recentManual=Caption(diagnostics,"",Gold,14),14,59,776,28);
-            Put(recentAuto=Caption(diagnostics,"",Mint,14),14,87,776,28);
-            matchPanel=Add(diagnostics,new Canvas {BackColor=Ink.Panel,Visible=false});
-            Put(matchPanel,0,33,806,88);
-            Put(matchCaption=Caption(matchPanel,"",Soft,13),14,0,778,25);
-            for(int i=0;i<4;i++)
-                Put(matchScores[i]=Caption(matchPanel,"",Mint,13),14+i%2*394,26+i/2*28,387,27);
-            matchPanel.BringToFront();
-            Put(Btn(box,"演示三选一",Demo),24,439,130,28);
-            Put(nextGame=Btn(box,"连续对局 · 开",ToggleNextGame),164,439,150,28);
-            Put(restore=Btn(box,"重连恢复上局",RestorePrevious),323,439,140,28);
-            Put(hudSwitch=Btn(box,"底部识别 · 开",ToggleHud),473,439,145,28);
-            Put(hudHint=Caption(box,"",Gold,13),627,438,203,31);
-            Put(Btn(box,"打开模拟卡面",Simulate),24,470,188,36);
-            Put(Btn(box,"导入本地图片",Import),229,470,188,36);
-            Put(Btn(box,"检查系统支持",CheckSystem),434,470,188,36);
-            Put(Btn(box,"查看帮助",HelpText),639,470,191,36);
+            Put(connect=Add(manualRow,new ShellButton("连接并识别",()=>BindSelected(true)){Active=true}),417,4,112,37);
+            connect.ForeColor=Mint;connect.Enabled=false;
+            sources.SelectedIndexChanged+=(s,e)=>connect.Enabled=sources.SelectedIndex>=0;
+            nextGame=Add(manualRow,new ShellButton("连续对局 · 开",ToggleNextGame){Toggle=()=>continuous,AccessibleName="连续对局"});
+            Put(Caption(manualRow,"连续对局",Soft,13),552,4,65,37);
+            Put(nextGame,619,2,97,42);
+            logOpen=Btn(box,"打开日志目录",OpenLogDirectory);
+            Put(logOpen,0,461,140,40);
+            Put(logStatus=Caption(box,"",Soft,13),152,461,215,40);
+            Put(restore=Add(box,new ShellButton("重连恢复上局",RestorePrevious){Active=true}),438,461,150,40);
+            Put(stopLink=Add(box,new ShellButton("停止并解绑",()=>Stop("已停止，已释放快捷键。"))),600,461,160,40);
+            keyLabel=Caption(recovery,"",Soft,13);
+            Put(keyLabel,24,75,712,39);
             RefreshPlan();
             SetUpPreferences();
+            SetUpData();
             SwitchPage(7);
             Stop("切回英雄联盟即可查看本局。");
             foreach(Control child in Controls) Remember(child,child==review || child==tools,false);
@@ -204,43 +523,13 @@ namespace HexDesk
             bounds.Inflate(-D(6),0);
             Write(g,name,bounds,!valid?Soft:selected?Mint:Ink.Text,14);
         }
-        private void Cycle()
-        {
-            interval=interval==2500?4000:interval==4000?1500:2500;
-            speed.Text="间隔 "+(interval/1000.0).ToString("0.#")+" 秒";
-        }
         private void ToggleOverlay()
         {
             show=!show;
             if (!show) HideOverlay(LogReason.Hidden);
             else Note(LogEvent.Overlay,LogReason.Manual);
-            showOverlay.Text="浮窗  ·  "+(show?"开":"关");
+            showOverlay.Text="游戏浮窗  ·  "+(show?"开":"关");
             State(show?"浮窗已开启，下一次可靠识别后显示。":"浮窗已关闭，监测模式保持不变。");
-        }
-        private void HelpText()
-        {
-            try
-            {
-                var area=Screen.FromControl(this).WorkingArea;
-                using (var dialog=new Form { Text="海斗助手  /  本地帮助",StartPosition=FormStartPosition.CenterParent,
-                    Width=Math.Min(area.Width,D(800)),Height=Math.Min(area.Height,D(580)),MinimizeBox=false })
-                {
-                    Add(dialog,new RichTextBox {Dock=DockStyle.Fill,ReadOnly=true,DetectUrls=false,BackColor=Ink.Panel,ForeColor=Ink.Text,
-                        BorderStyle=BorderStyle.None,Font=Face(15),Text=File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"README.md"))});
-                    dialog.ShowDialog(this);
-                }
-            }
-            catch (IOException) { State("未找到同目录的 README.md，请确认完整解压。"); }
-        }
-        private void Demo()
-        {
-            if (!AllowOffline()) return;
-            Stop("演示模式");
-            query.ResetMatch(false);
-            var scene=VisionService.Demo(query.Hero.Id);
-            query.ApplyScene(scene);
-            SwitchPage(0);
-            Say(scene.Status+"    ·    未捕获窗口");
         }
         // Keep these exception sets in sync with GearPlanner.Incompatible.
         private static bool Incompatible(int a,int b,int[] held)
@@ -297,9 +586,6 @@ namespace HexDesk
         }
         private void RecordOffer(Scene scene)
         {
-            // Only confirmed full offers from the currently authorised match
-            // may help disambiguate icon evidence. Never reuse imported history.
-            if(hudTrusted && automatic)hudOffers.UnionWith(scene.Cards.Select(c=>c.Id));
             bool verifying=Tracking && deferRound;
             if(ledger.Record(verifying?0:query.Round,scene.Cards.Select(c=>c.Id).ToArray(),
                 verifying,clock.ElapsedMilliseconds)) SyncLedger();
@@ -387,7 +673,7 @@ namespace HexDesk
                 return;
             }
             if(c is TextBoxBase || c is ListControl || c is UpDownBase) return;
-            foreach(Control child in c.Controls) Remember(child,tablePage,fixedBounds || c.Parent==settings || c==preferences);
+            foreach(Control child in c.Controls) Remember(child,tablePage,fixedBounds || c.Parent==settings || c==preferences || c==dataBox);
         }
         private Rectangle lastWork;
         private int lastDpi;
@@ -468,7 +754,6 @@ namespace HexDesk
                     ledger.Arrange();
                     equipment.Arrange();
                     arsenal.FitLayout();
-                    settings.Controls[0].SetBounds((settings.Width-D(856))/2,Math.Max(0,(settings.Height-D(510))/2),D(856),D(510));
                     Invalidate(true);
                 }
             }
@@ -476,10 +761,27 @@ namespace HexDesk
         }
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if(dataBox.Visible)
+            {
+                if(keyData==Keys.Escape){CloseData(true);return true;}
+                if(keyData==Keys.Tab || keyData==(Keys.Tab|Keys.Shift))
+                {
+                    if(rollBack.Visible && rollBack.Enabled && checkNow.Focused)rollBack.Focus();
+                    else if(checkNow.Enabled && !checkNow.Focused)checkNow.Focus();
+                    else CloseData(true);
+                    return true;
+                }
+            }
+            if(keyData==Keys.Escape && page==12 && !sources.DroppedDown)
+            {
+                if(manualRow.Visible){ToggleConnection();manualButton.Focus();}
+                else SwitchPage(4);
+                return true;
+            }
             if ((page==0 || page==10) && keyData==Keys.OemQuestion) { (page==0?query:library).FocusSearch(); return true; }
             return base.ProcessCmdKey(ref msg,keyData);
         }
-        protected override void OnShown(EventArgs e) { base.OnShown(e); if(TopLevel) { RefreshMonitor(true); StartMonitoringUI(); } }
+        protected override void OnShown(EventArgs e) { base.OnShown(e); if(TopLevel) { RefreshMonitor(true); StartMonitoringUI(); StartDataChecks(); } }
         protected override void OnResizeEnd(EventArgs e) { base.OnResizeEnd(e); RefreshMonitor(false); }
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
@@ -495,7 +797,7 @@ namespace HexDesk
             {
                 if(log!=null) { Note(LogEvent.Exit);log.Dispose();log=null; }
                 if(borderRequested){borderRequested=false;borderMode(0);}
-                timer.Dispose();overlay.Dispose();follower.Clear();
+                dataTimer.Dispose();timer.Dispose();overlay.Dispose();follower.Clear();
             }
             base.Dispose(disposing);
             if (disposing && planData!=null) planData.Dispose();

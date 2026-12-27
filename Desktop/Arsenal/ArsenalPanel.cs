@@ -19,7 +19,15 @@ namespace HexDesk
             | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl;
         private const TextFormatFlags One = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding
             | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
-        private readonly string assetDir, optionFile;
+        private string assetDir;
+        private readonly string optionFile;
+        internal void RefreshRank(ArsenalData source,int id,int[] owned)
+        {
+            assetDir=RankData.Arsenal;
+            if(data!=null) data.UseSource(source);
+            heroId=0;
+            Sync(id,owned);
+        }
         private readonly Label context = new Label(), footer = new Label(), prompt = new Label(), count = new Label();
         private readonly TextBox search = new TextBox();
         private readonly ListBox listing = new ListBox();
@@ -36,7 +44,7 @@ namespace HexDesk
         private bool prefer = true, updating, ready, persistError;
         private string error;
 
-        public ArsenalPanel() : this(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "arsenal"),
+        public ArsenalPanel() : this(RankData.Arsenal,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "HexDesk", "arsenal.options")) { }
 
@@ -62,7 +70,7 @@ namespace HexDesk
             context.ForeColor = Gold;
             count.ForeColor = Mint;
             count.TextAlign = ContentAlignment.MiddleRight;
-            var captions = new[] { "核心路线", "热门装备", "联动组合", "流派套路", "海克斯词典" };
+            var captions = new[] { "核心路线", "热门装备", "双卡组合", "出装推导", "海克斯词典" };
             for (int i = 0; i < tabs.Length; i++)
             {
                 int tab = i;
@@ -167,7 +175,7 @@ namespace HexDesk
         {
             if (data != null) data.Dispose();
             data = null;
-            error = "离线装备数据缺失、损坏或版本不一致，请检查程序旁的 arsenal 目录和 assets 版本。";
+            error = "离线装备数据缺失、损坏或版本不一致，请检查 ARAMKit 数据库。";
         }
 
         private void Switch(int tab)
@@ -224,11 +232,11 @@ namespace HexDesk
             finally { listing.EndUpdate(); updating = false; }
             int matched = matches.Count(x => x.Match > 0);
             count.Text = matches.Length + " 条" + (selected.Length > 0 ? "  ·  关联 " + matched : "");
-            footer.Text = (persistError ? "选项未保存  ·  " : "") + "公开快照 " + Book.Patch + "  /  " + Book.Date
+            footer.Text = (persistError ? "选项未保存  ·  " : "") + "ARAMKit " + Book.Patch + "  /  " + Book.Date
                 + "    " + (currentTab == 0 ? "仅统计已成型路线。关联按装备交集推导，胜率不随已选改变。"
                 : currentTab == 1 ? "单件按选取率排列。已选关联仅影响排序，胜率为英雄单件汇总。"
-                : currentTab == 2 ? "分别统计单卡配装备、双卡。胜率不代表因果收益。"
-                : currentTab == 3 ? "保留原资料提示。推导示例按样本量组合，仅供参考。"
+                : currentTab == 2 ? "双卡按实际样本展示。没有单件装备与单卡的联合统计。"
+                : currentTab == 3 ? "按同分段路线和机制推导，不代表卡装联合胜率。"
                 : "可检索效果关键词。单卡胜率按当前英雄的全部轮次汇总。");
             ShowDetail();
         }

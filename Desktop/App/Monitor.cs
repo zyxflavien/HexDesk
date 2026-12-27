@@ -25,9 +25,9 @@ namespace HexDesk
         private readonly Canvas settings=new Canvas();
         private readonly OverlayWindow overlay=new OverlayWindow();
         private readonly ComboBox sources=new ComboBox();
-        private readonly Label targetLabel, resultLabel, keyLabel, contextLabel, countLabel, recentManual, recentAuto, lastRecognized;
-        private readonly Button autoButton, speed, showOverlay;
-        private Practice practice;
+        private readonly Label targetLabel,keyLabel,contextLabel;
+        private readonly Button showOverlay,manualButton,connect,stopLink;
+        private readonly Canvas manualRow;
         private WindowTarget target;
         private bool automatic, busy, show=true, inFront, onceBound, autoBound, closing;
         private int interval=2500;
@@ -38,8 +38,6 @@ namespace HexDesk
         private Rectangle readingArea;
         private int readingVersion=-1;
         private string lastApplied="";
-        private int manualCount,autoCount,fullCount,pairCount,incompleteCount,noCardCount,shopCount,lostCount,faultCount;
-        private bool readingManual;
         private readonly Button selfSwitch,retrySelf;
         private readonly Label selfHint;
         private bool autoSelf=true;
@@ -199,12 +197,12 @@ namespace HexDesk
         {
             selfSwitch.Text="自动认英雄 · "+(autoSelf?"开":"关");
             Mark(selfSwitch,autoSelf);
-            retrySelf.Enabled=autoSelf && target!=null && target.MatchClient;
-            selfHint.ForeColor=query.Confirmed?Mint:Gold;
+            retrySelf.Visible=autoSelf && target!=null && target.MatchClient;
+            selfHint.ForeColor=query.Confirmed?Mint:target==null?Soft:Gold;
             selfHint.Text=DraftStatus.Length>0?DraftStatus+(entryHero==0?" · 进局复核":" · 可手动纠正"):query.Confirmed?query.SourceName+"确认"+
                 ((query.Origin==HeroOrigin.Skills || query.Origin==HeroOrigin.Both)?" · 最多 "+confirmedSlots+" 槽":"")+"  ·  纠正时保留本局":
                 !autoSelf?"未确认本人，请手选英雄":
-                target==null?"未确认本人 · 对局中核对头像和技能":
+                target==null?"结合选人信息、头像和技能确认本人。":
                 !target.MatchClient?"等锁定后核对英雄名与左栏":
                 !inFront?"等待前台"+(portraitNote.Length==0?"":"  ·  上次"+portraitNote):
                 (portraitNote.Length==0?"等待复核":portraitNote)+"  ·  可手选或纠正";
@@ -283,7 +281,6 @@ namespace HexDesk
         private long nextHud,lastHud,restoreGrace;
         private Rectangle hudBounds;
         private int hudHero;
-        private readonly HashSet<int> hudOffers=new HashSet<int>();
         private readonly HashSet<int> mutedGear=new HashSet<int>();
         private readonly Dictionary<int,int> hudGear=new Dictionary<int,int>(),hudCards=new Dictionary<int,int>();
         private string hudNote="",hudDetails="";
@@ -323,13 +320,26 @@ namespace HexDesk
             hudSwitch.Text="底部识别 · "+(hudEnabled?"开":"关");
             Mark(hudSwitch,hudEnabled);
             hudHint.Text=!hudEnabled?"保留已选与已购":
-                !automatic?"自动时核对已选与已购":
+                !automatic?"对局中自动核对底部的海克斯和装备图标。":
                 !hudTrusted?"仅限验证通过的对局":
                 !query.Confirmed?"等待确认本人":
                 hudNote.Length!=0?hudNote:!inFront?"等待对局前台":"等待清晰的底部图标";
         }
+        private int plainImage,plainRun;
+        private int IndependentImage(ScanFrame f,int[] held)
+        {
+            var fresh=f.HeldAugments.Except(held).ToArray();
+            if(!f.HudScanned || !f.HudChecked || f.HudText!=0 || f.HudAmbiguous!=0 ||
+                f.HudDiagnostics.Length!=8 || f.HudDiagnostics.Any(n=>n!=0) ||
+                f.HudRaw!=held.Length+1 || f.HeldAugments.Length!=f.HudRaw || fresh.Length!=1)
+            {plainImage=plainRun=0;return 0;}
+            plainRun=plainImage==fresh[0]?Math.Min(3,plainRun+1):1;
+            plainImage=fresh[0];
+            return plainRun==3?plainImage:0;
+        }
         private void BreakHud()
         {
+            plainImage=plainRun=0;
             hudGear.Clear();hudCards.Clear();hudHistory.Clear();lastHud=0;hudHero=0;
         }
         private readonly HashSet<string> HudTitles=new HashSet<string>(
@@ -416,7 +426,7 @@ namespace HexDesk
                     hudHistory.Count>0 && hudHistory.Last().Value.Length>0 &&
                     target.Foreground(out verified) && verified==bounds && target.HudVisible())
                 {
-                    AddObservation(now,Array.Empty<int>());hudGear.Clear();
+                    plainImage=plainRun=0;AddObservation(now,Array.Empty<int>());hudGear.Clear();
                     hudNote="文字短暂缺失 · 待复核";hudDetails="";
                     nextHud=Math.Min(nextHud,now+650);
                     return;
@@ -441,13 +451,16 @@ namespace HexDesk
             }
             if (hudBounds!=bounds || hudHero!=query.Hero.Id || now-lastHud>10000) BreakHud();
             hudHero=query.Hero.Id;hudBounds=bounds;lastHud=now;
+            int outside=offers.FilterImages(frame,query.Owned,query.IgnoredHud,now);
             var picks=VoteCards(frame,scene,now);
+            int image=IndependentImage(frame,query.Owned);
             var items=AdvanceHud(hudGear,frame.HeldItems);
             int added=0;
             updatingFromScan=true;
             try {added=query.AddHudCards(picks);}
             finally {updatingFromScan=false;}
             int[] held=query.Owned;
+            if(added==1 && image!=0 && held.Contains(image))offers.ResolveImage(image,held,query.IgnoredHud);
             frame.HudAdded=added;
             if(frame.HudState!=InventoryState.Limit)
             {
@@ -481,8 +494,12 @@ namespace HexDesk
                 added>0?"已补记 "+added+" 卡 · 共 "+held.Length+" 卡":
                 frame.HudState==InventoryState.Limit?"超过六张，请手动核对":
                 frame.HudState==InventoryState.Ignored?"已忽略撤销的卡":
-                frame.HudState==InventoryState.Ambiguous?"图标难区分，可按轮补记":
+                frame.HudState==InventoryState.Ambiguous && offers.HasTwins(held)?"同图 · 请按批补记":
+                frame.HudState==InventoryState.Ambiguous?
+                    (frame.HudDiagnostics.Length==8 && frame.HudDiagnostics[0]>0?"共图缺候选":
+                     frame.HudDiagnostics.Length==8 && frame.HudDiagnostics[1]>0?"共图多候选":"图标难区分")+" · 可补记":
                 frame.HudState==InventoryState.Confirming?"识别 "+frame.HudIds.Length+" 卡 · 复核 "+frame.HudEvidence+"/3":
+                outside>0?"候选不符 · 可按批补记":
                 frame.HudState==InventoryState.NoHit?"未匹配卡片 · 可按轮补记":
                 "本局已记 "+held.Length+" 卡 · "+bought.Count+" 件";
             hudDetails="图标 "+frame.HudRaw+"  ·  待区分 "+frame.HudAmbiguous+"  ·  候选 "+frame.HudIds.Length+
@@ -492,14 +509,6 @@ namespace HexDesk
         #endregion
 
         private readonly AutoRound tracker=new AutoRound();
-        private readonly Button follow,fixedRound;
-        private readonly Button[] roundButtons=new Button[5];
-        private readonly Label roundHint;
-        private readonly Canvas matchPanel;
-        private readonly Button matchButton;
-        private readonly Label matchCaption;
-        private readonly Label[] matchScores=new Label[4];
-        private bool showingMatches;
         private bool autoRounds=true,seeded,updatingFromScan;
         private int[] stableDeal=Array.Empty<int>();
         private bool deferRound;
@@ -523,20 +532,14 @@ namespace HexDesk
         }
         private void InterruptRounds()
         {
-            rejectRun=0;ForgetEvidence();BreakHud();
+            rejectRun=0;ForgetEvidence();BreakHud();offers.Unclear();
             if (seeded) tracker.LostFocus(clock.ElapsedMilliseconds);
-        }
-        private void SetFollow(bool value)
-        {
-            if (value==autoRounds) return;
-            autoRounds=value;
-            ChooseRound(value && query.Round==0?1:query.Round);
         }
         private void ChooseRound(int round)
         {
             stableDeal=Array.Empty<int>();deferRound=false;
             ledger.Interrupt();
-            if (round==0) autoRounds=false;
+            autoRounds=round!=0;
             tracker.Reset();
             seeded=false;
             startRound=Math.Max(1,round);
@@ -575,118 +578,24 @@ namespace HexDesk
             FollowStatus();
             SelfStatus();HudStatus();
             contextLabel.Text=ShortContext()+"  ·  "+(show?"浮窗开":"浮窗关");
-            Mark(follow,autoRounds);
-            Mark(fixedRound,!autoRounds);
-            int marked=autoRounds && !seeded?startRound:query.Round;
-            for(int i=0;i<5;i++) Mark(roundButtons[i],marked==i);
-            roundHint.Text=!autoRounds?"手动固定  ·  "+(query.Round==0?"全轮汇总":"第 "+query.Round+" 轮")+"，监测时保持不变":
-                target!=null && target.Synthetic?"模拟卡面不推进轮次":
-                seeded?(automatic?"自动轮次  /  ":"已暂停  /  ")+tracker.Hint+"    ·    推测可能有误，点「全轮」可退出":
-                "开启自动监测后从第 "+startRound+" 轮开始推测    ·    中途加入可指定起始轮，点「全轮」可退出";
-        }
-        private void Counts()
-        {
-            countLabel.Text=target==null?"绑定后显示识别次数和最近结果。":
-                "手动 "+manualCount+"    自动 "+autoCount+"    完整 "+fullCount+"    局部 "+pairCount+
-                "    未见卡面 "+noCardCount+"    卡面未读全 "+incompleteCount+"    商店 "+shopCount+"    失焦 "+lostCount+"    异常 "+faultCount;
-        }
-        private void ResetCounts()
-        {
-            ClearPortraitIssue();portraitNote="";portraitScans=0;
-            manualCount=autoCount=fullCount=pairCount=incompleteCount=noCardCount=shopCount=lostCount=faultCount=0;
-            recentManual.Text="最近手动    —"; recentAuto.Text="最近自动    —";
-            lastRecognized.Text="";
-            if (showingMatches) ToggleMatches();
-            ShowMatches(null,"");
-            Counts();
-        }
-        private void ToggleMatches()
-        {
-            showingMatches=!showingMatches;
-            countLabel.Visible=recentManual.Visible=recentAuto.Visible=!showingMatches;
-            matchPanel.Visible=showingMatches;
-            matchButton.Text=showingMatches?"返回本次诊断":"查看匹配度";
-        }
-        private void ShowMatches(ScanFrame f,string source)
-        {
-            // The report is anonymous and belongs only to this frame. Never use
-            // presentation text as a signal for recommendations or tracking.
-            string brief=CardFusion.Summary(f);
-            string[] scores=brief.Replace("匹配度 · ","").Split(new[]{" / "},StringSplitOptions.RemoveEmptyEntries);
-            matchCaption.Text=scores.Length==0?"本帧暂无可评估的完整布局。识别三卡或四卡后可在此查看。":
-                source+"  "+DateTime.Now.ToString("HH:mm:ss")+"    每列综合匹配度    /    差为领先次名分值    /    名、文、图分别为标题、说明、图标";
-            for (int i=0;i<matchScores.Length;i++)
-            {
-                string item=i<scores.Length?scores[i]:"";
-                matchScores[i].Text=item;
-                matchScores[i].ForeColor=item.Contains("待核")?Gold:Mint;
-            }
-        }
-        // Only bounded categories and counts. No title, OCR line, frame or history.
-        private void Recent(bool manual,string reason)
-        {
-            if (target==null) return;
-            (manual?recentManual:recentAuto).Text=(manual?"最近手动":"最近自动")+"    "+
-                DateTime.Now.ToString("HH:mm:ss")+"    "+reason;
-            Counts();
-        }
-        private string Floating()
-        {
-            if(entryHero!=0 && overlay.Visible)return DraftStatus;
-            if (target!=null && target.MatchClient && !query.Confirmed && overlay.Visible)
-                return "仅卡名 · 本人未确认";
-            if (target!=null && !target.Synthetic && !query.Confirmed && !overlay.Visible)
-                return "本人未确认，等待复核或手选";
-            return !show?"浮窗已关":overlay.Visible?"浮窗已显示":"未显示浮窗，请核对已选和窗口大小";
         }
         private string NoOffer(ScanFrame f,Scene scene)
         {
             if (scene.Status.Contains("冲突")) return "场景冲突";
             if (scene.Status.Contains("选人")) return "选人未确认英雄";
-            if (scene.Status.Contains("异常")) { faultCount++;return "识别结果异常"; }
+            if (scene.Status.Contains("异常")) { return "识别结果异常"; }
             if (f.CardLayout==3 || f.CardLayout==4 || CardFusion.Summary(f).Length!=0 ||
                 (f.CardText.Count>0 && f.IconScores.Values.Any(column=>column!=null && column.Count>0)))
             {
-                incompleteCount++;
                 return "卡面未读全";
             }
-            noCardCount++;
             return "未见卡面，等待候选";
         }
-        private void Summarize(bool manual,Scene scene)
-        {
-            string reason;
-            if (scene.Partial!=null)
-            {
-                pairCount++;
-                reason="局部 "+scene.Cards.Count+" 张 / "+scene.Partial.Columns+" 列，缺位留空";
-            }
-            else if (scene.Cards.Count>0)
-            {
-                fullCount++;
-                reason="识别 "+scene.Cards.Count+" 张候选"+(scene.Status.Contains("近似")?"，有近似匹配":"");
-            }
-            else if (scene.Shop) { shopCount++; reason="商店"; }
-            else if (scene.Heroes.Count>0) reason="选人，识别 "+scene.Heroes.Count+" 位英雄";
-            else reason="已选 "+scene.Owned.Count+" 张，未确认候选";
-            lastRecognized.Text="上次命中    "+DateTime.Now.ToString("HH:mm:ss")+(manual?"  手动  ":"  自动  ")+reason;
-            if(scene.Heroes.Count>0 && overlay.Visible)
-            {
-                var strips=overlay.DraftStrips;
-                int bench=strips.Count(x=>x.BenchSlot>=0);
-                int side=strips.Count(x=>x.DraftHero>0 && x.SidebarSlot>=0);
-                int middle=strips.Count(x=>x.DraftHero>0 && x.BenchSlot<0 && x.SidebarSlot<0);
-                Recent(manual,"左侧 "+side+" · 备战席 "+bench+" · 中央 "+middle+" · 名单 "+
-                    strips.Where(x=>x.Roster!=null).Sum(x=>x.Roster.Length));
-            }
-            else Recent(manual,reason+"  ·  "+Floating());
-        }
-
         private void TogglePickKeys()
         {
             pickEnabled=!pickEnabled;
             ReleaseOffer();
-            pickSwitch.Text=pickEnabled?"Ctrl + Shift + 1–4  记卡 · 开":"快捷记卡 · 关";
+            pickSwitch.Text=pickEnabled?"快捷记卡 · 开":"快捷记卡 · 关";
             Mark(pickSwitch,pickEnabled);
             State(pickEnabled?"精确完整卡面出现后按 Ctrl + Shift + 1–4，按从左到右的位置记卡。请保持卡面直到复核。":
                 "已关闭快捷记卡，仍可在对比页确认已选。");
@@ -737,7 +646,7 @@ namespace HexDesk
                 if (!Native.RegisterHotKey(Handle,PickKey+registeredColumns,0x4006,Keys.D1+registeredColumns))
                 {
                     ReleaseOffer();pickEnabled=false;
-                    pickSwitch.Text="记卡键冲突 · 已关";
+                    pickSwitch.Text="快捷记卡 · 冲突";
                     Mark(pickSwitch,false);
                     return;
                 }
@@ -800,8 +709,6 @@ namespace HexDesk
         private void CancelScan()
         {
             ClearPortraitIssue();ForgetEvidence();BreakHud();hudNote=hudDetails="";
-            if (pending!=0) Recent(true,"切换模式，已取消等待");
-            if (readingVersion==generation) Recent(readingManual,"切换模式，已取消识别");
             generation++;
             pending=0; lastApplied="";
             HideOverlay();
@@ -915,7 +822,7 @@ namespace HexDesk
             }
             target=window;automatic=true;inFront=false;next=0;
             if(stage==2) {matchWindow=window.Handle;matchEnded=false;VerifyHud();StartRounds();}
-            Counts();Register();Note(LogEvent.Bind);
+            Register();Note(LogEvent.Bind);
             State(stage==1?"客户端已连接，等待选人。":"已接入对局，自动识别中。");
             StartPreview(handoff,now);
         }
@@ -941,12 +848,12 @@ namespace HexDesk
             query.Owned.Length==0 && bought.Count==0;
         private void FollowStatus()
         {
-            nextGame.Text=!continuous?"连续对局 · 关":waiting?"连续对局 · 等待":
-                follower.Armed?"连续对局 · 就绪":automatic && target!=null?"连续对局 · 未接入":"连续对局 · 开";
+            nextGame.Text="连续对局 · "+(continuous?"开":"关");
             Mark(nextGame,continuous);
             discoveryButton.Text=discoveryEnabled?"全自动 · 开":"全自动 · 关";
             Mark(discoveryButton,discoveryEnabled);
-            restore.Enabled=CanRestore;
+            restore.Visible=restore.Enabled=CanRestore;
+            stopLink.Enabled=target!=null || waiting || discover;
         }
         private void ToggleNextGame()
         {
@@ -1008,7 +915,7 @@ namespace HexDesk
         {
             // Snapshot only when leaving the old match, including late backfills.
             int hero=query.Confirmed?query.Hero.Id:previousHero;
-            var picks=query.SavePicks();var choices=ledger.SaveChoices();
+            var picks=query.SavePicks();var choices=ledger.SaveChoices();var waveHistory=offers.Save();
             int[] items=bought.ToArray(),suppressed=mutedGear.ToArray();
             int mode=focus,round=query.Round;
             bool hasData=query.Owned.Length>0 || items.Length>0 || round>1 ||
@@ -1022,7 +929,7 @@ namespace HexDesk
             query.ResetMatch();
             if (!nextTarget.Foreground(out actual) || actual!=bounds)
             {
-                picks();choices();bought.AddRange(items);mutedGear.UnionWith(suppressed);focus=mode;planKey="";
+                picks();choices();waveHistory();bought.AddRange(items);mutedGear.UnionWith(suppressed);focus=mode;planKey="";
                 query.SetRound(round);
                 Stop("接续时已失焦，已保留原记录，请重新绑定。");
                 return;
@@ -1030,7 +937,7 @@ namespace HexDesk
             target=nextTarget;
             waiting=false;matchEnded=false;matchWindow=target.Handle;
             sources.Items.Clear();sources.Items.Add(target);sources.SelectedIndex=0;
-            Counts();Register();
+            Register();
             automatic=true;next=0;VerifyHud();Note(LogEvent.Handoff);
             StartRounds();
             if (hasData)
@@ -1038,7 +945,7 @@ namespace HexDesk
                 previousHero=hero;restoreGrace=now+30000;
                 previousMatch=()=>{
                     if (!query.Confirmed && hero>0) query.RestoreHero(hero);
-                    picks();choices();bought.AddRange(items);mutedGear.UnionWith(suppressed);focus=mode;planKey="";
+                    picks();choices();waveHistory();bought.AddRange(items);mutedGear.UnionWith(suppressed);focus=mode;planKey="";
                     tracker.Reset();seeded=false;startRound=Math.Max(1,round);
                     query.SetRound(round);
                     StartRounds();
@@ -1061,7 +968,7 @@ namespace HexDesk
             probeAt=0;
             if(target!=null || waiting) Note(wait?LogEvent.Waiting:LogEvent.Unbind,
                 wait?LogReason.Waiting:closing?LogReason.Closed:LogReason.Changed);
-            waiting=wait;hudTrusted=false;hudOffers.Clear();nextHud=restoreGrace=0;
+            waiting=wait;hudTrusted=false;offers.Unbind();nextHud=restoreGrace=0;
             previousMatch=null;
             previousHero=(wait || keepDiscovery) && query.Confirmed?query.Hero.Id:keepDiscovery?previousHero:0;
             if (!wait) follower.Clear();
@@ -1073,17 +980,14 @@ namespace HexDesk
             if (target!=null && !target.Synthetic) ResetRounds();
             target=null;
             if (query.Confirmed && query.Origin!=HeroOrigin.Manual) query.ForgetHero();
-            ResetCounts();
+            ClearPortraitIssue();portraitNote="";portraitScans=0;
             sources.Items.Clear(); sources.Text="";
-            if (practice!=null && !practice.IsDisposed) { var old=practice; practice=null; old.Close(); }
             tools.ResetSession();
             visibleHeroes=new int[0];
             benchNote="";
             if (page==2 && !closing) SyncPanels();
             lastResult="";
-            autoButton.Text="开启自动";
-            keyLabel.Text="绑定后可用     Ctrl + Shift + F8  单次短显     /     Ctrl + Shift + F9  持续刷新或暂停";
-            targetLabel.Text="未绑定    /    刷新列表，选中游戏窗口，再点「绑定并开启自动」。";
+            keyLabel.Text="自动连接失败？点「手动连接」，选择游戏窗口后连接。";
             State(reason);
         }
         private void State(string message)
@@ -1092,27 +996,11 @@ namespace HexDesk
             state.Text=waiting?"◌ 等待下一局":target==null?(discover?"◌ 全自动等待":"○  离线模式"):automatic?(inFront?"● 自动监测中":"◌ 自动等前台"):"● 手动模式";
             Mark(state,target!=null || discover);
             if (automatic && !inFront) state.ForeColor=Gold;
-            autoButton.Text=target==null && discoveryEnabled && !waiting?(discover?"暂停全自动":"恢复全自动"):
-                automatic?"暂停自动监测":"开启自动监测";
-            autoButton.BackColor=automatic?Selected:Stroke;
-            autoButton.ForeColor=automatic?Gold:Mint;
-            if (target!=null)
-            {
-                string mode=automatic?(inFront?"自动监测中":"自动已开 · 等待前台"):"手动识别";
-                targetLabel.Text=mode+"    /    "+(managedStage==1?"全自动 · 选人客户端":managedStage==2?"全自动 · 对局":
-                    target.Synthetic?"模拟卡面":"手动绑定 "+target.Handle.ToString("X"))+
-                    (automatic?"    /    无需再按热键，切回目标即可":"    /    可单次识别或开启自动");
-                targetLabel.ForeColor=automatic?Mint:Soft;
-            }
-            else
-            {
-                if (waiting) targetLabel.Text="等待下一局  /  不采集画面  /  点「停止并解绑」取消";
-                else if(discover)targetLabel.Text="全自动等待  /  只认前台的英雄联盟客户端或对局，无需绑定";
-                else if(discoveryEnabled)targetLabel.Text="全自动已暂停  /  点「恢复全自动」继续，或手动绑定";
-                else targetLabel.Text="全自动已关闭  /  可刷新列表，手动绑定窗口";
-                targetLabel.ForeColor=discover?Mint:waiting?Gold:Soft;
-            }
-            resultLabel.Text=message;
+            targetLabel.Text=target==null?(waiting?"等待下一局":discover?"全自动已开，等待游戏进入前台。":
+                discoveryEnabled?"识别已暂停，回常用设置即可恢复。":"未连接。打开全自动或手动选择游戏窗口。"):
+                (managedStage==1?"选人客户端":managedStage==2?"对局窗口":"手动连接")+
+                (automatic?inFront?" · 正在识别":" · 等待前台":" · 已暂停");
+            targetLabel.ForeColor=automatic?Mint:Soft;
             UpdateLive();
             if(section!=1)Say(target!=null && automatic && inFront ? ShortContext() : message);
         }
@@ -1143,7 +1031,7 @@ namespace HexDesk
             }
             finally { sources.EndUpdate(); }
             if (target!=null) State("列表已刷新，原绑定和监测模式已保留。仅更换目标时需要重新绑定。");
-            else State(sources.Items.Count==0?"暂无可选窗口。请先还原目标窗口。":"请打开下拉框自行选择目标，再点「绑定并开启自动」。");
+            else State(sources.Items.Count==0?"暂无可选窗口。请先还原目标窗口。":"请打开下拉框自行选择目标，再点「连接并识别」。");
         }
         private void BindSelected(bool start)
         {
@@ -1158,20 +1046,13 @@ namespace HexDesk
             if (start && !automatic) ToggleAuto();
             else if (start) State("自动已开，无需重复启动。切回目标窗口即可。");
         }
-        private bool AllowOffline()
-        {
-            if (target==null && !waiting) return true;
-            SwitchPage(12);
-            State("仍保留当前绑定。若要导入图片、演示或模拟，请先点击「停止并解绑」。");
-            return false;
-        }
         private void Bind(WindowTarget selected)
         {
             if (selected==null || !selected.CanBind()) { State("请刷新并选择有效的窗口。"); return; }
             discover=false;managedStage=0;ForgetCandidate();
             if (selected.SameAs(target))
             {
-                State(automatic?"同一窗口已开启自动。想改为手动，请点「暂停自动监测」。":"同一窗口已绑定，仍为手动模式。");
+                State(automatic?"同一窗口已开启自动。可在常用设置暂停。":"同一窗口已绑定，仍为手动模式。");
                 return;
             }
             if (!selected.Synthetic) Stop("切换目标");
@@ -1186,22 +1067,24 @@ namespace HexDesk
                 sources.Items.Add(selected);
                 sources.SelectedIndex=0;
             }
-            Counts();
             Register();
-            State((onceBound && autoBound ? "" : "部分热键不可用，请用页面按钮。")+"切回目标窗口后按 Ctrl + Shift + F8，或在本页开启自动监测。");
+            State((onceBound && autoBound ? "" : "部分热键不可用，请检查按键冲突。")+"已连接，切回游戏即可。");
         }
-        private void Simulate()
+        private void ToggleConnection()
         {
-            if (!AllowOffline()) return;
-            Stop("准备模拟卡面");
-            practice=new Practice(query.Hero.Id,Screen.FromControl(this).WorkingArea);
-            practice.FormClosed+=(s,e)=> { if (practice==s) { practice=null; Stop("模拟已结束，捕获已停止。"); } };
-            practice.Show();
-            Bind(new WindowTarget(practice.Handle,true));
+            bool open=!manualRow.Visible;
+            manualRow.Visible=open;
+            keyLabel.Visible=!open;
+            manualButton.Text=open?"收起连接   ∧":"手动连接   ⌄";
+            if(!open)
+            {
+                sources.Items.Clear();
+                connect.Enabled=false;
+            }
         }
         private void RequestOnce()
         {
-            if (target==null) { State("请先选择并绑定窗口，或打开模拟卡面。"); return; }
+            if (target==null) { State("请先连接游戏窗口。"); return; }
             pending=clock.ElapsedMilliseconds+12000;
             State(busy?"已排入一次手动识别。请保持目标在前台。":"请在 12 秒内切换到目标窗口，前台确认后识别一次。");
             Tick();
@@ -1211,14 +1094,13 @@ namespace HexDesk
             if(target==null && discoveryEnabled && !waiting)
             {
                 ForgetSkin();discover=!discover;ForgetCandidate();probeAt=0;
-                State(discover?"已恢复全自动。":"已暂停，点「恢复全自动」继续。");return;
+                State(discover?"已恢复全自动。":"已暂停，点「恢复识别」继续。");return;
             }
             if (target==null) { State("请先选择并绑定窗口。"); return; }
             CancelScan();
             automatic=!automatic;hudTrusted=false;
             if(managedStage!=0){discover=automatic;ForgetCandidate();probeAt=0;}
             next=0;
-            autoButton.Text=automatic?"暂停自动":"开启自动";
             if (!automatic) { ForgetSkin();follower.Clear(); InterruptRounds(); tools.ResetSession(); }
             else
             {
@@ -1235,6 +1117,7 @@ namespace HexDesk
         private void Tick()
         {
             if (closing) return;
+            if (!busy && requestedRank!=null) { ApplyRank(); ShowData(); }
             RefreshLog();PollBorder();
             if(page==4)UpdateLive();
             long now=clock.ElapsedMilliseconds;
@@ -1262,7 +1145,6 @@ namespace HexDesk
             if (registeredColumns!=0 && (!front || bounds!=lastBounds || now>=offerUntil)) ReleaseOffer();
             if (front && generation==readingVersion && readingArea!=bounds)
             {
-                Recent(readingManual,"窗口移动或缩放，本次结果已丢弃");
                 InterruptRounds();
                 generation++; lastApplied=""; next=0;
                 Note(LogEvent.Moved);HideOverlay(LogReason.Moved);
@@ -1273,7 +1155,6 @@ namespace HexDesk
             {
                 pending=0;
                 string reason=front?"上一帧仍在处理，单次请求已超时":"12 秒内未切回目标，单次请求已取消";
-                Recent(true,reason);
                 State(reason);
             }
             if (managedStage!=0 && !front)verifiedFront=false;
@@ -1285,8 +1166,6 @@ namespace HexDesk
                 {
                     HideOverlay();
                     InterruptRounds();
-                    lostCount++; Counts();
-                    if (readingVersion==generation) Recent(readingManual,"识别时失焦，本帧已丢弃");
                     generation++; lastApplied="";
                     State("目标已失焦，浮窗已隐藏。"+(automatic?"切回目标后自动继续。":"切回后可用单次热键。"));
                 }
@@ -1496,7 +1375,8 @@ namespace HexDesk
             Scene observed=null;
             LogReason outcome=LogReason.Cancelled;
             bool requestHud=!imported && HudArmed && start>=nextHud && (!CanRestore || start>=restoreGrace);
-            var offered=requestHud?hudOffers.ToArray():Array.Empty<int>();
+            var offered=requestHud?offers.Scope(query.Owned,query.IgnoredHud):Array.Empty<int>();
+            var known=requestHud?query.Owned:Array.Empty<int>();
             if(requestHud) nextHud=start+1000;
             var claim=confirmSlot<0?null:offer;
             bool allowPartial=!imported && automatic && show && inFront && selected!=null && !selected.Synthetic;
@@ -1504,9 +1384,7 @@ namespace HexDesk
                 continuity.PairReference(selected,requested,start):null;
             if (!imported)
             {
-                readingVersion=version; readingArea=requested; readingManual=manual;
-                if (manual) manualCount++; else autoCount++;
-                Counts();
+                readingVersion=version; readingArea=requested;
             }
             busy=true;
             try
@@ -1540,7 +1418,7 @@ namespace HexDesk
                             if(input.HudState!=InventoryState.None)return false;
                             if(generation!=version || !selected.Foreground(out live) || live!=requested)
                             {input.HudState=InventoryState.Foreground;return false;}
-                            input.HudOffered=offered;
+                            input.HudOffered=offered;input.HudKnown=known;
                             return true;
                         };
                     }
@@ -1588,7 +1466,6 @@ namespace HexDesk
                     outcome=response!=null && currentBounds!=Rectangle.Empty?LogReason.Moved:LogReason.Blur;
                     InterruptRounds();
                     HideOverlay(outcome);
-                    Recent(manual,"目标已移动或失焦，本帧已丢弃");
                     State("目标位置或前台状态已变化，本帧已丢弃。"); return;
                 }
                 var f=response.frame;
@@ -1610,7 +1487,6 @@ namespace HexDesk
                     return;
                 }
                 string prefix=imported?"图片":selected.Synthetic?"模拟窗口":"窗口";
-                ShowMatches(f,imported?prefix:manual?"手动":"自动");
                 if (scene==null)
                 {
                     if(clientOnly && PendingDraft==0)ForgetSkin();
@@ -1633,9 +1509,6 @@ namespace HexDesk
                             expires=Math.Min(expires,lastDraftAt+DraftTtlMs);
                         }
                         else delay=OnGap(selected,currentBounds,f,null);
-                        faultCount++;
-                        Recent(manual,(f.Error.Contains("超时")?"识别超时":"临时捕获异常")+
-                            (automatic?"  ·  自动继续":"  ·  可再试一次"));
                     }
                     State(lastResult); return;
                 }
@@ -1663,8 +1536,23 @@ namespace HexDesk
                     ObserveHud(f,scene,currentBounds,requestHud,clock.ElapsedMilliseconds);
                     if (requestSelf) ObserveSelf(f,scene,currentBounds,clock.ElapsedMilliseconds);
                     ObserveRound(f,scene,clock.ElapsedMilliseconds);
-                    if(ReliableDeal(f,scene,currentBounds) && !(Tracking && tracker.Hint.Contains("冲突")))
-                        RecordOffer(scene);
+                    bool full=ReliableDeal(f,scene,currentBounds);
+                    if(automatic && selected.MatchClient && !selected.Synthetic && inFront)
+                    {
+                        if(full)offers.Full(scene.Cards.Select(c=>c.Id).ToArray(),clock.ElapsedMilliseconds,hudTrusted);
+                        else
+                        {
+                            // A lone title or unrelated scene can block HUD scanning
+                            // without invalidating the last complete offer.
+                            if(f.CardLayout!=0 && response.pair==null && scene.Partial==null &&
+                                CardContinuity.Ambiguous(scene) && hudTrusted)
+                                offers.LayoutOnly(f.CardLayout,clock.ElapsedMilliseconds,f);
+                            else if(f.CardLayout!=0 || scene.Partial!=null || scene.Cards.Count>0 ||
+                                f.CardText.Count!=0 || f.IconScores.Count!=0)offers.Unclear(true);
+                            else offers.Battle(scene.Shop,CheckPlay(f,scene)==InventoryState.None);
+                        }
+                    }
+                    if(full && !(Tracking && tracker.Hint.Contains("冲突")))RecordOffer(scene);
                 }
                 bool unknown=!imported && !selected.Synthetic && !query.Confirmed;
                 if (claim!=null)
@@ -1679,7 +1567,6 @@ namespace HexDesk
                         if(query.Owned.Length>=Book.MaxOwned) {State("已选六张，请先撤销误记。");return;}
                         query.ToggleOwned(id,Tracking && deferRound?0:query.Round);
                         next=clock.ElapsedMilliseconds+CardContinuity.PollMs;
-                        Recent(true,"快捷确认已选 · 第 "+(confirmSlot+1)+" 列");
                         State("已记入「"+name+"」，可在已选栏撤销。助手不会操作游戏。");
                         return;
                     }
@@ -1711,7 +1598,6 @@ namespace HexDesk
                         expires=Math.Min(pairExpiry,now+CardContinuity.PartialMs);
                         if (!overlay.Visible) HideOverlay();
                         delay=CardContinuity.RetryMs;
-                        Summarize(manual,pair);
                         lastResult=prefix+" · "+pair.Status+(entryHero!=0?"，"+DraftStatus:unknown?"，仅卡名，请手选英雄。":"，主面板保留上次完整结果。");
                     }
                     else
@@ -1721,8 +1607,6 @@ namespace HexDesk
                         delay=OnGap(selected,currentBounds,f,scene);
                         if(liveDraft || (followingDraft && f.CardLayout==0 && !scene.Status.Contains("冲突")))
                             delay=DraftPollMs;
-                        Recent(manual,why.StartsWith("未见卡面")?why:why+(overlay.Visible?"  ·  正在复核卡面":
-                            show?"  ·  无可靠浮窗结果":"  ·  浮窗已关"));
                     }
                     State(lastResult); return;
                 }
@@ -1785,7 +1669,6 @@ namespace HexDesk
                     ArmOffer(f,scene,currentBounds,start);
                 }
                 else HideOverlay();
-                if (!imported) Summarize(manual,scene);
                 lastResult=prefix+" · "+scene.Status+"   /   "+f.Width+" × "+f.Height+"，"+f.Lines.Count+" 行";
                 if (unknown && scene.Heroes.Count==0)
                     lastResult+=entryHero!=0?"    ·    "+DraftStatus:autoSelf?"    ·    本人未确认，等待复核或手选":"    ·    请手选英雄";
@@ -1870,28 +1753,6 @@ namespace HexDesk
             HideOverlay();
             if (automatic) lastResult+="  ·  自动监测仍开启";
             return quick?CardContinuity.RetryMs:interval;
-        }
-        private void Import()
-        {
-            if (!AllowOffline()) return;
-            if (busy) { State("请在当前识别结束后再导入。"); return; }
-            Stop("导入图片时已停止窗口监测。");
-            using(var file=new OpenFileDialog { Filter="本地图片|*.png;*.jpg;*.jpeg;*.bmp;*.webp",Title="选择本机图片",RestoreDirectory=true })
-                if(file.ShowDialog(this)==DialogResult.OK) { State("正在本机识别图片…"); Scan(file.FileName,Rectangle.Empty); }
-        }
-        private async void CheckSystem()
-        {
-            if (busy || automatic) { State("请暂停监测，等待当前识别完成。"); return; }
-            busy=true;
-            int version=generation;
-            try
-            {
-                State("正在检查系统捕获和 OCR 支持…");
-                string msg=await Task.Run(()=>CaptureService.Diagnostics());
-                if (!closing && version==generation) State(msg);
-            }
-            catch(Exception ex) { if (!closing && version==generation) State(ex.Message); }
-            finally { busy=false; }
         }
         private void StartMonitoringUI()
         {

@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -23,6 +24,12 @@ namespace HexDesk
         Confirming, Confirmed, AlreadyHeld, Ignored, Limit
     }
 
+    internal enum HudFilter
+    {
+        Vote, Held, Undone, NoHistory, Unverified, Repeated, Outside,
+        Closed, Previous, OldBatch, Shared, Competing, Count
+    }
+
     internal enum SelfEvidence { None, Portrait, Skills, Both, Conflict }
 
     public sealed class ScanFrame
@@ -46,6 +53,10 @@ namespace HexDesk
         internal bool HudChecked,HudScanned;
         internal InventoryState HudState;
         internal int HudRaw,HudAmbiguous,HudEvidence,HudAdded,HudText;
+        internal int[] HudBeforeFilter=Array.Empty<int>();
+        internal HudFilter[] HudFilters=Array.Empty<HudFilter>();
+        internal int[] HudDiagnostics=Array.Empty<int>();
+        internal int[] HudKnown=Array.Empty<int>();
         internal int[] HudOffered=Array.Empty<int>(),HudIds=Array.Empty<int>(),HudCounts=Array.Empty<int>();
         internal int[] HeldItems=Array.Empty<int>(),HeldAugments=Array.Empty<int>();
         public float SelfScore, SelfMargin;
@@ -320,7 +331,8 @@ namespace HexDesk
             f.HudChecked=f.HudScanned=false;
             f.HudState=InventoryState.MissingPixels;
             f.HudRaw=f.HudAmbiguous=f.HudEvidence=f.HudAdded=f.HudText=0;
-            f.HudOffered=f.HudIds=f.HudCounts=Array.Empty<int>();
+            f.HudFilters=Array.Empty<HudFilter>();f.HudBeforeFilter=Array.Empty<int>();
+            f.HudKnown=f.HudDiagnostics=f.HudOffered=f.HudIds=f.HudCounts=Array.Empty<int>();
             f.HeldItems=f.HeldAugments=Array.Empty<int>();
             if (allowed==null || pixels==IntPtr.Zero || w<800 || h<480 || w>10000 || h>10000 ||
                 stride<4*w || (long)h*stride>int.MaxValue || f.Width!=w || f.Height!=h ||
@@ -332,9 +344,15 @@ namespace HexDesk
                 if (!allowed(f)) return;
                 f.HudScanned=true;
                 int raw,ambiguous;
-                var cards=HudAugments.Detect(pixels,w,h,stride,f.HudOffered,out raw,out ambiguous);
+                int[] diagnostics;
+                // Known IDs help read old slots but cannot create new grants.
+                var keys=f.HudKnown.Length==0?f.HudOffered:f.HudOffered.Union(f.HudKnown).ToArray();
+                var cards=HudAugments.Detect(pixels,w,h,stride,keys,out raw,out ambiguous,out diagnostics);
                 if (!allowed(f)) return;
                 f.HeldItems=CheckIds(gear,6);
+                if(diagnostics!=null && diagnostics.Length==8 && diagnostics.All(n=>n>=0 && n<=64) &&
+                    diagnostics.Take(6).Sum()==ambiguous)
+                    f.HudDiagnostics=diagnostics.ToArray();
                 // Exclude repeated, unknown or invalid identities individually.
                 var accepted=new List<int>();
                 if(cards!=null && cards.Length<=64)
@@ -348,11 +366,16 @@ namespace HexDesk
                         }
                     accepted.RemoveAll(duplicate.Contains);
                     ambiguous+=duplicate.Count;
+                    if(f.HudDiagnostics.Length==8)f.HudDiagnostics[5]+=duplicate.Count;
                 }
                 f.HudRaw=Math.Min(64,Math.Max(0,raw));
                 f.HudAmbiguous=Math.Min(64,Math.Max(0,ambiguous));
                 if(accepted.Count<=Book.MaxOwned) f.HeldAugments=accepted.ToArray();
-                else f.HudAmbiguous=accepted.Count;
+                else
+                {
+                    if(f.HudDiagnostics.Length==8)f.HudDiagnostics[5]+=accepted.Count;
+                    f.HudAmbiguous=Math.Min(64,ambiguous+accepted.Count);
+                }
                 f.HudState=InventoryState.None;
                 f.HudChecked=true;
             }

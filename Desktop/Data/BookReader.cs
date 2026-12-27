@@ -6,6 +6,9 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 
 namespace HexDesk
 {
@@ -161,16 +164,9 @@ namespace HexDesk
                 {
                     var aug = new Aug { Id = reader.ReadUInt16(), Name = Text(reader), Rarity = reader.ReadUInt16() };
                     Check(aug.Id > 0 && aug.Rarity >= 1 && aug.Rarity <= 3);
-                    aug.IconGroup=reader.ReadUInt16();
-                    int size=Length(reader,8192);
-                    var raw=reader.ReadBytes(size);
-                    Check(raw.Length==size);
-                    aug.Terms=Utf8.GetString(raw);
-                    Check(aug.Terms.Length%2==0 && aug.Terms.All(c=>c>='\u3400' && c<='\u9fff'));
                     db.Augments.Add(aug);
                     db.Names.Add(aug.Id, aug.Name);
                 }
-                Check(db.Augments.All(a=>db.Names.ContainsKey(a.IconGroup)));
                 int heroes = Length(reader);
                 Check(heroes > 0);
                 for (int i = 0; i < heroes; i++) ReadPage(reader, db, sprites);
@@ -185,12 +181,98 @@ namespace HexDesk
         public static void Load(string assetDir)
         {
             if (string.IsNullOrWhiteSpace(assetDir)) throw new ArgumentException("缺少离线资源目录。", "assetDir");
+            current = ReadSnapshot(assetDir);
+        }
+
+        // Both ranks share an immutable identity catalogue. Keep complete snapshots
+        // alive while switching, including portraits still borrowed by controls.
+        private static Snapshot allRanks, highRanks;
+        internal static void OpenRanks(string all, string high, string tier)
+        {
+            var a=ReadSnapshot(all);
+            var b=ReadSnapshot(high);
+            Check(a.Date==b.Date && a.Patch==b.Patch &&
+                a.Heroes.OrderBy(h=>h.Id).Select(h=>new{h.Id,h.Name,h.Title}).SequenceEqual(
+                b.Heroes.OrderBy(h=>h.Id).Select(h=>new{h.Id,h.Name,h.Title})) &&
+                a.Augments.OrderBy(x=>x.Id).Select(x=>new{x.Id,x.Name,x.Rarity}).SequenceEqual(
+                b.Augments.OrderBy(x=>x.Id).Select(x=>new{x.Id,x.Name,x.Rarity})));
+            LoadCues(a,b);
+            allRanks=a; highRanks=b;
+            SelectRank(tier);
+        }
+
+        [DataContract]
+        private sealed class CardText
+        {
+            [DataMember] public int id { get; set; }
+            [DataMember] public string name { get; set; }
+            [DataMember] public string icon { get; set; }
+            [DataMember] public string description { get; set; }
+        }
+
+        // Derive text cues and shared icon identities from the installed catalog.
+        // No image templates are required for text matching.
+        private static void LoadCues(Snapshot all, Snapshot high)
+        {
+            var path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"updater","catalog","augments.json");
+            CardText[] rows;
+            using(var file=File.OpenRead(path))
+            {
+                Check(file.Length>0 && file.Length<=4*1024*1024);
+                rows=(CardText[])new DataContractJsonSerializer(typeof(CardText[])).ReadObject(file);
+            }
+            Check(rows!=null && rows.Length==all.Augments.Count);
+            var cards=rows.ToDictionary(x=>x.id);
+            var families=rows.GroupBy(x=>x.icon).ToDictionary(g=>g.Key,g=>g.Min(x=>x.id));
+            var local=HudAugments.LocalFamilies();
+            if(local.Count!=0)
+            {
+                Check(local.Count==cards.Count && cards.Keys.All(local.ContainsKey));
+                foreach(var row in rows) families[row.icon]=local[row.id];
+                Check(rows.All(row=>families[row.icon]==local[row.id]));
+            }
+            var ignore=new HashSet<string>((
+                "你的 你会 你在 你有 为你 使你 你对 你所 当你 你将 一个 一名 一次 每次 获得 提供 "+
+                "造成 伤害 魔法 物理 增加 提升 持续 时间 生命 命值 护甲 攻击 速度 技能 急速 额外 敌人 敌方 英雄 "+
+                "目标 友方 队友 敌军 己方 减少 法术 冷却 期间 当前 数值 对局 任务 奖励 进度 层数 层时 "+
+                "最高 如果 触发 效果 这个 该效 所有 每秒 可以 并且 并对 同时 以及 其中 这些 变为 成为").Split(' '));
+            var cues=new Dictionary<int,HashSet<string>>();
+            foreach(var row in rows)
+            {
+                Check(!string.IsNullOrEmpty(row.icon) && !string.IsNullOrEmpty(row.name));
+                string text=(row.description??"").Normalize(NormalizationForm.FormKC)
+                    .Replace(row.name.Normalize(NormalizationForm.FormKC)," ");
+                text=Regex.Replace(text,"当前对局数值|当前任务进度|所选技能|随等级变化"," ");
+                var pairs=new HashSet<string>();
+                foreach(Match run in Regex.Matches(text,@"[\u3400-\u9fff]+"))
+                    for(int i=1;i<run.Length;i++) pairs.Add(text.Substring(run.Index+i-1,2));
+                pairs.ExceptWith(ignore);
+                cues.Add(row.id,pairs);
+            }
+            var counts=cues.Values.SelectMany(c=>c).ToLookup(t=>t);
+            foreach(var aug in all.Augments.Concat(high.Augments))
+            {
+                var row=cards[aug.Id];
+                Check(aug.Name==row.name);
+                aug.IconGroup=families[row.icon];
+                aug.Terms=string.Concat(cues[aug.Id].Where(t=>counts[t].Count()<=8).OrderBy(t=>t,StringComparer.Ordinal));
+            }
+        }
+
+        internal static void SelectRank(string tier)
+        {
+            if (tier!="all" && tier!="high") throw new ArgumentOutOfRangeException(nameof(tier));
+            current = tier=="all" ? allRanks : highRanks;
+        }
+
+        private static Snapshot ReadSnapshot(string assetDir)
+        {
             var db = new Snapshot();
             using (var file = File.OpenRead(Path.Combine(assetDir, "book.bin")))
             using (var reader = new BinaryReader(file, Utf8))
             {
                 Check(file.Length > 40 && file.Length <= 32 * 1024 * 1024);
-                Check(Encoding.ASCII.GetString(reader.ReadBytes(8)) == "HEXBOOK3");
+                Check(Encoding.ASCII.GetString(reader.ReadBytes(8)) == "HEXBOOK2");
                 var checksum = reader.ReadBytes(32);
                 using (var sha = SHA256.Create()) Check(sha.ComputeHash(file).SequenceEqual(checksum));
                 file.Position = 40;
@@ -201,7 +283,7 @@ namespace HexDesk
                     throw;
                 }
             }
-            current = db;
+            return db;
         }
     }
 }

@@ -8,9 +8,9 @@ using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("海斗助手")]
 [assembly: AssemblyProduct("海斗助手")]
-[assembly: AssemblyVersion("2.0.5.0")]
-[assembly: AssemblyFileVersion("2.0.5.0")]
-[assembly: AssemblyInformationalVersion("2.0.5")]
+[assembly: AssemblyVersion("2.1.1.0")]
+[assembly: AssemblyFileVersion("2.1.1.0")]
+[assembly: AssemblyInformationalVersion("2.1.1")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName=".NET Framework 4.8")]
 
 namespace HexDesk
@@ -32,10 +32,33 @@ namespace HexDesk
             const uint DllDirectory=0x100, SystemDirectory=0x800;
             IntPtr library=LoadLibraryEx(Path.Combine(root,"HexCapture.dll"),IntPtr.Zero,DllDirectory|SystemDirectory);
             if(library==IntPtr.Zero) return 4;
-            try { if(GetProcAddress(library,"HexReadV2")==IntPtr.Zero) return 4; }
+            try { if(GetProcAddress(library,"HexReadV2")==IntPtr.Zero || GetProcAddress(library,"HexBorderMode")==IntPtr.Zero) return 4; }
             finally { FreeLibrary(library); }
-            using (var data=new ArsenalData(Path.Combine(root,"arsenal")))
-                return data.IsComplete()?0:5;
+            foreach(string tier in new[]{"all","high"})
+            {
+                RankData.Select(tier);
+                if (!RankData.Source.IsComplete()) return 5;
+            }
+            return CheckUpdater(Path.Combine(root,"updater"))?0:6;
+        }
+
+        private static bool CheckUpdater(string root)
+        {
+            if (!AkStore.VerifyUpdater(root)) return false;
+            var manifest=Path.Combine(root,"catalog.json");
+            if (new FileInfo(manifest).Length>65536) return false;
+            var expected=new System.Web.Script.Serialization.JavaScriptSerializer()
+                .Deserialize<System.Collections.Generic.Dictionary<string,string>>(File.ReadAllText(manifest));
+            var names=new[]{"augments.json","items.json","champion-riot.json","item-riot.json"}
+                .Concat(Enumerable.Range(0,6).Select(i=>"champion"+i+".png"))
+                .Concat(Enumerable.Range(0,9).Select(i=>"item"+i+".png")).ToArray();
+            if (expected==null || expected.Count!=names.Length) return false;
+            using(var sha=System.Security.Cryptography.SHA256.Create())
+            foreach(string name in names)
+            using(var file=File.OpenRead(Path.Combine(root,"catalog",name)))
+                if (!string.Equals(BitConverter.ToString(sha.ComputeHash(file)).Replace("-",""),expected[name],
+                    StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
         }
 
         [STAThread]
@@ -45,7 +68,8 @@ namespace HexDesk
             try
             {
                 string root=AppDomain.CurrentDomain.BaseDirectory;
-                Book.Load(Path.Combine(root,"assets"));
+                AkStore.Initialize(root,check);
+                RankData.Open(check);
                 if (check) return CheckInstall(root);
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);

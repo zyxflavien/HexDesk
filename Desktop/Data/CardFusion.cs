@@ -93,6 +93,44 @@ namespace HexDesk
             }
         }
 
+        // Veto only. A clear changed title or a different strong icon is
+        // enough to invalidate history, never enough to confirm a new row.
+        internal static bool ContradictsRow(ScanFrame f,int[] row)
+        {
+            var db=Dictionary();
+            foreach(var l in f.Lines)
+            {
+                if(!Valid(l,f))continue;
+                double y=CenterY(l)/f.Height;
+                if(y<.36 || y>.47)continue;
+                string name=Normalize(l.Text);
+                if(!db.Titles.Contains(name))continue;
+                for(int i=0;i<row.Length;i++)
+                {
+                    double x=f.Width*.5+(i-(row.Length-1)*.5)*.34*f.Height;
+                    if(Math.Abs(CenterX(l)-x)<=.055*f.Height && db.Cards[row[i]].Key!=name)return true;
+                }
+            }
+            foreach(var line in f.IconScores)
+            {
+                int i=line.Key-10*row.Length;
+                if(i<0 || i>=row.Length || line.Value==null)return true;
+                int family=IconFamily(row[i]);
+                float known=0,other=0;
+                foreach(var icon in line.Value)
+                    if(IconFamily(icon.Key)==family)known=Math.Max(known,icon.Value);
+                    else other=Math.Max(other,icon.Value);
+                if(other>=.82f && other>=known+.05f)return true;
+            }
+            return false;
+        }
+
+        internal static int IconFamily(int id)
+        {
+            Entry card;
+            return Dictionary().Cards.TryGetValue(id,out card) ? card.Family : id;
+        }
+
         private static string Normalize(string raw, bool description = false)
         {
             const string from = "槍裝龍俠師鎖場擇聖備體選門陣營對戰張敵術劍衛靈擊護獲傷處層發動標種飛彈將當變額間總與時轉殺為強惡";

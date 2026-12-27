@@ -26,9 +26,9 @@ namespace HexDesk
             internal DateTime Time;
             internal string Kind, Outcome, Mode, Layer, Reason, Bench, Choice, Sidebar, Source,Identity;
             internal int SkillSlots, Hits;
-            internal string Hud;
+            internal string Hud,Filtered;
             internal int HudRaw,HudAmbiguous,HudEvidence,HudAdded,HudText;
-            internal int[] HudCandidates;
+            internal int[] HudCandidates,HudDiagnostics;
             internal bool HudScanned;
             internal int Hero, Round, Ms, Flags, Layout, BenchLabels, ChoiceLabels, SidebarLabels, SidebarCandidates, SidebarHeld, Index, Section, Changed;
             internal int[] Cards, Held, Choices, Slots;
@@ -122,6 +122,39 @@ namespace HexDesk
             return values.Cast<int>().Where(i=>i>0).ToArray();
         }
 
+        private static readonly string[] HudDecisionNames={
+            "参与复核","已记","已撤销","无历史","末组未核实","跨批重复","非末组候选",
+            "该批已记或撤销","已有图案","旧批无证据","共图冲突","同批多张","数量不符"
+        };
+        private static string FilteredIcons(Dictionary<string,object> d)
+        {
+            var ids=Ids(d,"hudBeforeFilter",6);
+            object obj;
+            if(ids.Length==0 || !d.TryGetValue("hudFilters",out obj))return "";
+            var values=obj as object[];
+            if(values==null || values.Length!=ids.Length)return "";
+            var names=Enum.GetNames(typeof(HudFilter));
+            var parts=new List<string>();
+            for(int i=0;i<ids.Length;i++)
+            {
+                int index=Array.IndexOf(names,values[i] as string);
+                if(index<0 || index>=HudDecisionNames.Length || !Book.Augments.Any(a=>a.Id==ids[i]))return "";
+                parts.Add(ids[i]+" "+HudDecisionNames[index]);
+            }
+            return string.Join("，",parts);
+        }
+        private static readonly string[] HudReasons={
+            "共图缺候选","共图多候选","分差不足","颜色冲突","图案不足","重复或布局冲突","候选辅助","局部补位"
+        };
+        private static int[] HudReasonsOf(Dictionary<string,object> d)
+        {
+            object obj;
+            if(!d.TryGetValue("hudDiagnostics",out obj))return Array.Empty<int>();
+            var values=obj as object[];
+            if(values==null || values.Length!=8 || values.Any(i=>!(i is int) || (int)i<0 || (int)i>64))
+                return Array.Empty<int>();
+            return values.Cast<int>().ToArray();
+        }
         private static bool Missing(string state,int actual,int expected)
         {
             if (state=="Hidden" || state=="Imported" || state=="Rechecking") return false;
@@ -144,9 +177,9 @@ namespace HexDesk
                 Reason=Code(d,"reason",Reasons), Outcome=Code(d,"result",Reasons), Mode=Code(d,"mode",Modes),
                 Hero=Number(d,"hero",int.MaxValue), Round=Number(d,"round",4), Layout=Number(d,"layout",4),
                 Changed=Number(d,"changedMask",15),
-                Hud=Code(d,"hudReason",Inventory),HudScanned=Flag(d,"hudScanned",true),
+                Filtered=FilteredIcons(d),Hud=Code(d,"hudReason",Inventory),HudScanned=Flag(d,"hudScanned",true),
                 HudRaw=Number(d,"hudRawHits",64),HudAmbiguous=Number(d,"hudAmbiguous",64),
-                HudCandidates=Ids(d,"hudCandidates",6),HudText=Number(d,"hudTextCount",6),
+                HudDiagnostics=HudReasonsOf(d),HudCandidates=Ids(d,"hudCandidates",6),HudText=Number(d,"hudTextCount",6),
                 HudEvidence=Number(d,"hudEvidence",3),HudAdded=Number(d,"hudAdded",6),
                 Source=Code(d,"selfSource",Sources),Identity=Code(d,"identity",Sources),
                 SkillSlots=Number(d,"skillSlots",4),Hits=Number(d,"hits",3),
@@ -639,6 +672,10 @@ namespace HexDesk
             {
                 lines.Add(InventoryDetail(e));
                 if(e.HudScanned)lines.Add("候选 "+e.HudCandidates.Length+"，待区分 "+e.HudAmbiguous+"，文字 "+e.HudText);
+                if(e.HudScanned && !string.IsNullOrEmpty(e.Filtered))lines.Add("筛选前 "+e.Filtered);
+                if(e.HudScanned && e.HudDiagnostics!=null && e.HudDiagnostics.Any(n=>n>0))
+                    lines.Add(string.Join("  ",Enumerable.Range(0,e.HudDiagnostics.Length).Where(i=>e.HudDiagnostics[i]>0)
+                        .Select(i=>HudReasons[i]+" "+e.HudDiagnostics[i])));
             }
             if (e.Ms>=0) lines.Add("识别耗时 "+e.Ms+" 毫秒");
             if (e.Layer!="") lines.Add("浮窗 "+e.Layer);

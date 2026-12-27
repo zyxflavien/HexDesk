@@ -1,4 +1,5 @@
-"""Generate the desktop equipment catalog from the project's local Chinese snapshot."""
+"""Generate the desktop equipment catalog from local ARAMKit and Riot data."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -115,22 +116,25 @@ def indexed(rows):
     return result
 
 
-def snapshot():
+def catalog():
     try:
         local_entry(CACHE, directory=True)
-        meta = read_json(CACHE / "snapshot.json")
-        check(re.fullmatch(r"[a-f0-9]{64}", meta["version"]), "Invalid snapshot name")
-        source = CACHE / meta["version"]
+        updater = CACHE / "updater"
+        local_entry(updater, directory=True)
+        source = updater / "catalog"
         local_entry(source, directory=True)
+        manifest = read_json(updater / "catalog.json")
+        for name in ("items.json", "item-riot.json", "augments.json"):
+            path = source / name
+            check(local_entry(path).st_size <= 16_000_000 and
+                  hashlib.sha256(path.read_bytes()).hexdigest() == manifest[name],
+                  f"Catalog checksum mismatch: {name}")
     except FileNotFoundError:
-        raise CatalogError("Provide cache/snapshot.json and its version directory") from None
+        raise CatalogError("Run python -I -B tools/refresh.py --baseline first") from None
     items = indexed(read_json(source / "items.json"))
     riot = read_json(source / "item-riot.json")
     augs = indexed(read_json(source / "augments.json"))
-    patch = meta["patch"]
-    check(re.fullmatch(r"[0-9]+\.[0-9]+", patch)
-          and re.fullmatch(re.escape(patch) + r"\.[0-9]+", riot["version"]),
-          "Item data must match the snapshot patch")
+    check(riot["version"] == "16.24.1" and riot["type"] == "item", "Unexpected Riot item catalog")
     data = {}
     for i, item in items.items():
         record = riot["data"][str(i)]
@@ -315,7 +319,7 @@ namespace HexDesk
 
 
 def render():
-    data = snapshot()
+    data = catalog()
     kinds = classify(data)
     rows = []
     for i, t in sorted(data.items()):

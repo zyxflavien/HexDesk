@@ -19,12 +19,14 @@ namespace HexDesk
             internal int Blue, Green;
             internal float[] V;
             internal float[][] Template;
+            internal float[] Edges;
             internal double DX,DY,Span;
         }
 
         private struct Hit
         {
-            internal int Id, X, Y, Size;
+            internal int Id, X, Y, Size, Reject, Prototype;
+            internal bool Assisted, Local;
             internal float Score;
         }
 
@@ -52,8 +54,50 @@ namespace HexDesk
             return true;
         }
 
+        // Horizontal and vertical contrast within the glyph. No sample touches
+        // the outer rim or the lower-right numeric overlay, even at low scale.
+        private static readonly int[] Core=Array.FindAll(Masks[1],p=>
+            p%24>=4 && p%24<20 && p/24>=4 && p/24<20 && (p%24<13 || p/24<13));
+
+        private static bool Edges(float[] grid,float[] output)
+        {
+            double power=0;
+            int j=0;
+            foreach(int p in Core)
+            {
+                float x=grid[p+1]-grid[p-1], y=grid[p+24]-grid[p-24];
+                output[j++]=x;output[j++]=y;
+                power+=x*x+y*y;
+            }
+            if(power<Core.Length*144) return false;
+            float scale=(float)(1/Math.Sqrt(power));
+            for(int i=0;i<j;i++) output[i]*=scale;
+            return true;
+        }
+
+        private static float Correlation(float[] x,float[] y)
+        {
+            float sum=0;
+            for(int i=0;i<x.Length;i++) sum+=x[i]*y[i];
+            return sum;
+        }
+
         // A missing generator output is a supported text-only configuration.
         static partial void AddLocalModels(Action<int[], int, int, byte[]> add);
+
+        // A generator may merge visually identical icons with different file names.
+        // Keep the text, card and HUD paths in agreement about such ties.
+        internal static Dictionary<int,int> LocalFamilies()
+        {
+            var families=new Dictionary<int,int>();
+            foreach(var model in Models.Value)
+            {
+                int first=int.MaxValue;
+                foreach(int id in model.Ids) first=Math.Min(first,id);
+                foreach(int id in model.Ids) families.Add(id,first);
+            }
+            return families;
+        }
 
         private static Model[] ReadModels()
         {
@@ -80,6 +124,8 @@ namespace HexDesk
                 model.DX=(x1+x0)*.5-11.5;
                 model.DY=(y1+y0)*.5-11.5;
                 model.Template=new float[Masks.Length][];
+                model.Edges=new float[Core.Length*2];
+                Edges(Array.ConvertAll(gray,v=>(float)v),model.Edges);
                 for(int m=0;m<Masks.Length;m++)
                 {
                     model.Template[m]=Array.ConvertAll(Masks[m],p=>(float)gray[p]);
@@ -156,6 +202,7 @@ namespace HexDesk
             }
 
             private readonly float[] full=new float[576];
+            private readonly float[] edges=new float[Core.Length*2];
             private readonly float[] similarities;
             private readonly float[][] observed={new float[Masks[0].Length],new float[Masks[1].Length]};
             // Independent budgets by slot centre. Keep the pixel plane continuous so
@@ -207,7 +254,7 @@ namespace HexDesk
                 return power<16*16*cells.Length ? 0 : (float)(dot/Math.Sqrt(power));
             }
 
-            // Locate by the central glyph first. Compare all 160 complete prototypes
+            // Locate by the central glyph first. Compare all complete prototypes
             // at that same registration, including near twins outside the offer history.
             private void Propose(int x0,int y0,int x1,int y1,int count,IntPtr pixels,int stride,
                 int top,int skip,HashSet<int> offered,List<Hit> hits)
@@ -269,8 +316,132 @@ namespace HexDesk
                 Confirm(cx,cy,step,pixels,stride,top,skip,offered,hits,false);
             }
 
+            // A translucent HUD wash adds colour to shadows and highlights alike.
+            // Project each colour channel onto the zero-mean matched shape. Constant
+            // offsets cancel. Measure shadow bias separately to distinguish a wash
+            // from a genuinely different foreground hue or a competing offered icon.
+            private bool SupportsContrast(IntPtr pixels,int stride,int top,int skip,
+                double cx,double cy,double step,int mask,int winner,float best,
+                double blue,double green,HashSet<int> offered)
+            {
+                var target=models[winner];
+                if(offered==null || !WasOffered(target,offered) || step<1 ||
+                    !Edges(full,edges) || Correlation(edges,target.Edges)<.90f) return false;
+                var cells=Masks[mask];
+                var vector=target.Template[mask];
+                double b=0,g=0,r=0,darkB=0,darkG=0;
+                int dark=0;
+                for(int i=0;i<cells.Length;i++)
+                {
+                    int p=cells[i];
+                    int x=(int)Math.Round(cx+(p%24-11.5)*step);
+                    int y=(int)Math.Round(cy+(p/24-11.5)*step);
+                    int color=Marshal.ReadInt32(pixels,(top+y*skip)*stride+x*skip*4);
+                    int cb=color&255,cg=(color>>8)&255,cr=(color>>16)&255;
+                    double weight=vector[i];
+                    b+=cb*weight;g+=cg*weight;r+=cr*weight;
+                    if(weight<-.012 && observed[mask][i]<-.012)
+                    {
+                        darkB+=cb-cr;darkG+=cg-cr;dark++;
+                    }
+                }
+                double sum=r+g+b;
+                if(dark<40 || sum<=0 || Math.Min(r,Math.Min(g,b))<sum*.14) return false;
+                double db=300*(b-r)/sum,dg=300*(g-r)/sum;
+                double eb=db-target.Blue,eg=dg-target.Green;
+                double err=Math.Sqrt(eb*eb+eg*eg);
+                double biasB=blue-target.Blue,biasG=green-target.Green;
+                if(err>15 || Math.Sqrt(biasB*biasB+biasG*biasG)<err+5) return false;
+                darkB/=dark;darkG/=dark;
+                if(darkB*biasB+darkG*biasG<9*Math.Sqrt(biasB*biasB+biasG*biasG)) return false;
+                for(int i=0;i<models.Length;i++)
+                {
+                    if(i==winner || similarities[i]<best-.065f) continue;
+                    var rival=models[i];
+                    if(WasOffered(rival,offered)) return false;
+                    double x=db-rival.Blue,y=dg-rival.Green;
+                    if(similarities[i]>best-.04f && Math.Sqrt(x*x+y*y)<err+5) return false;
+                }
+                return true;
+            }
+
+            // Some HUD glyphs use a flat fill instead of the card's gradient.
+            // Confirm the hue across many bright pixels. A single average colour
+            // (including that of a mixed or clipped icon) is not sufficient.
+            private static int FlatHue(double b,double g)
+            {
+                if(b< -24 && g< -6 && g-b>9) return 1;
+                if(b>9 && g>7 && Math.Abs(b-g)<8) return 2;
+                if(g< -13 && b-g>15 && b> -7 && b<18) return 3;
+                return 0;
+            }
+
+            private static int TemplateHue(Model m)
+            {
+                if(m.Blue< -20 && m.Green<0) return 1;
+                if(m.Blue>9 && m.Green>6) return 2;
+                if(m.Blue>=-12 && m.Blue<=14 && m.Green< -3) return 3;
+                return 0;
+            }
+
+            private int FlatVariant(int hue,float best,HashSet<int> offered)
+            {
+                int match=-1;
+                float peak=0,next=0;
+                for(int i=0;i<models.Length;i++)
+                {
+                    float v=similarities[i];
+                    if(TemplateHue(models[i])!=hue)
+                    {
+                        if(v>best-.04f && WasOffered(models[i],offered)) return -1;
+                        continue;
+                    }
+                    if(v>peak) {next=peak;peak=v;match=i;}
+                    else if(v>next) next=v;
+                }
+                if(match<0 || peak<.95f || best-peak>.023f || peak-next<.025f ||
+                    !WasOffered(models[match],offered) || !Edges(full,edges) ||
+                    Correlation(edges,models[match].Edges)<.91f) return -1;
+                return match;
+            }
+
+            // In a narrow brightness tie, require the foreground edges to rank the
+            // offered glyph first as well. A faint tier frame can otherwise dominate
+            // the margin. The caller supplies one final offer plus previously known
+            // slots. A second plausible offered shape, even in a known slot, vetoes.
+            private int ResolveTie(HashSet<int> offered,float best,double blue,double green,
+                double cx,double cy,double step)
+            {
+                if(offered==null || offered.Count>9 || best<.93f || step<1 ||
+                    !Edges(full,edges)) return -1;
+                int match=-1;
+                for(int i=0;i<models.Length;i++)
+                {
+                    if(similarities[i]<best-.04f || !WasOffered(models[i],offered)) continue;
+                    if(match>=0) return -1;
+                    match=i;
+                }
+                // Do not turn a runner-up into the winner merely because it was
+                // offered. Two near-identical gradients also require abstention.
+                if(match<0 || similarities[match]!=best) return -1;
+                var candidate=models[match];
+                double db=blue-candidate.Blue,dg=green-candidate.Green;
+                if(db*db+dg*dg>15*15) return -1;
+                float edge=Correlation(edges,candidate.Edges);
+                if(edge<.95f) return -1;
+                for(int i=0;i<models.Length;i++)
+                {
+                    if(i==match || similarities[i]<best-.035f) continue;
+                    float other=Correlation(edges,models[i].Edges);
+                    if(other+.004f>=edge) return -1;
+                }
+                if(!Sample(gray,w,h,cx+step*candidate.DX,cy+step*candidate.DY,step*candidate.Span,sample) ||
+                    Dot(sample,candidate.V)<.82f) return -1;
+                return match;
+            }
+
             private void Confirm(double cx,double cy,double step,IntPtr pixels,int stride,
-                int top,int skip,HashSet<int> offered,List<Hit> hits,bool rim)
+                int top,int skip,HashSet<int> offered,List<Hit> hits,bool rim,bool local=false)
             {
                 if(!ReadGrid(cx,cy,step)) return;
                 int bright=0;
@@ -303,10 +474,13 @@ namespace HexDesk
                         step*model.Span,sample)) return;
                     scores[winner]=Dot(sample,model.V);
                 }
-                if(scores[winner]<.78f) return;
+                bool edgeMatch=(mask!=0 || local) && best>=.93f && best-second>=.012f &&
+                    Edges(full,edges) && Correlation(edges,model.Edges)>=.82f;
+                if(scores[winner]<.78f && !edgeMatch) return;
                 // Estimate colour from the matched foreground, not border/counter pixels.
                 // Luminance alone cannot separate many recoloured tier variants.
                 double blue=0,green=0,total=0;
+                int brightCount=0,warm=0,cool=0,violet=0;
                 for(int i=0;i<cells.Length;i++)
                 {
                     if(obs[i]<.045f || model.Template[mask][i]<.045f) continue;
@@ -315,12 +489,21 @@ namespace HexDesk
                     int iy=(int)Math.Round(cy+(p/24-11.5)*step);
                     int color=Marshal.ReadInt32(pixels,(top+iy*skip)*stride+ix*skip*4);
                     int b=color&255,g=(color>>8)&255,r=(color>>16)&255;
+                    int sum=b+g+r;
+                    if(sum>=330)
+                    {
+                        brightCount++;
+                        int band=FlatHue(300.0*(b-r)/sum,300.0*(g-r)/sum);
+                        if(band==1) warm++;
+                        if(band==2) cool++;
+                        if(band==3) violet++;
+                    }
                     double weight=obs[i]*obs[i];
                     blue+=(b-r)*weight;green+=(g-r)*weight;total+=(r+g+b)*weight;
                 }
                 if(total<=0) return;
                 double db=300*blue/total-model.Blue, dg=300*green/total-model.Green;
-                bool known=best-second>=.012f && Math.Abs(db)<=32 && Math.Abs(dg)<=32;
+                bool known=Math.Abs(db)<=32 && Math.Abs(dg)<=32;
                 // Small, resampled graphics can resemble a neighbouring tier more
                 // than their original. A competing tint can veto, never reassign.
                 double error=Math.Sqrt(db*db+dg*dg);
@@ -331,26 +514,107 @@ namespace HexDesk
                         double b=300*blue/total-models[i].Blue, g=300*green/total-models[i].Green;
                         if(Math.Sqrt(b*b+g*g)+10<error) {known=false;break;}
                     }
-                int id=0;
+                // A glyph may have several frame and colour variants. For a strong
+                // glyph whose top luminance template conflicts with the foreground
+                // colour, compare *all* colour-compatible shapes before consulting
+                // the offer set. Never rescue a weak shape or a contested variant.
+                bool variant=false;
+                bool hueResolved=false;
+                // Subpixel alignment may reverse the two closest luminance scores.
+                // Use the same colour proof on either side of such a tie.
+                if((!known || best-second<.012f) && offered!=null &&
+                    best>=.96f && step>=1 && brightCount>=16)
+                {
+                    int hue=FlatHue(300*blue/total,300*green/total);
+                    int votes=hue==1 ? warm : hue==2 ? cool : hue==3 ? violet : 0;
+                    if(votes>=brightCount*.85 && (known ? hue==TemplateHue(model) : hue!=TemplateHue(model)))
+                    {
+                        int match=FlatVariant(hue,best,offered);
+                        if(match>=0)
+                        {
+                            winner=match;model=models[match];
+                            hueResolved=variant=known=true;
+                        }
+                    }
+                }
+                if(!known && best>=.96f && best-second>=.016f &&
+                    SupportsContrast(pixels,stride,top,skip,cx,cy,step,mask,winner,best,
+                        300*blue/total,300*green/total,offered))
+                    variant=known=true;
+                if(!known && offered!=null && best>=.96f && best-second>=.02f && error>=23 &&
+                    !WasOffered(model,offered) && Edges(full,edges) &&
+                    Correlation(edges,model.Edges)>=.87f)
+                {
+                    int match=-1;
+                    float peak=0,rival=0;
+                    for(int i=0;i<models.Length;i++)
+                    {
+                        double b=300*blue/total-models[i].Blue,g=300*green/total-models[i].Green;
+                        if(b*b+g*g>14*14) continue;
+                        float value=similarities[i];
+                        if(value>peak) {rival=peak;peak=value;match=i;}
+                        else if(value>rival) rival=value;
+                    }
+                    if(match>=0 && peak>=.90f && peak-rival>=.03f && best-peak<=.08f &&
+                        Correlation(edges,models[match].Edges)>=.80f && WasOffered(models[match],offered))
+                    {
+                        model=models[match];
+                        winner=match;
+                        variant=known=true;
+                    }
+                }
+                bool separated=hueResolved || best-second>=.012f;
+                // Small luminance margins can arise from otherwise identical
+                // bronze/silver/gold silhouettes. Only disregard rivals when every
+                // close one contradicts the measured colour and the offer history.
+                if(known && !separated && offered!=null && WasOffered(model,offered) &&
+                    best>=.96f && best>second && error<=12 && Edges(full,edges) &&
+                    Correlation(edges,model.Edges)>=.88f)
+                {
+                    separated=true;
+                    for(int i=0;i<models.Length;i++)
+                    {
+                        if(i==winner || similarities[i]<best-.018f) continue;
+                        double b=300*blue/total-models[i].Blue,g=300*green/total-models[i].Green;
+                        if(b*b+g*g<26*26 || WasOffered(models[i],offered)) {separated=false;break;}
+                    }
+                    if(separated) variant=true;
+                }
+                if(known && !separated)
+                {
+                    int match=ResolveTie(offered,best,300*blue/total,300*green/total,cx,cy,step);
+                    if(match>=0)
+                    {
+                        winner=match;model=models[match];
+                        separated=variant=true;
+                    }
+                }
+                int id=0, reject=!known ? 3 : !separated ? 2 : 4;
+                known=known && separated;
                 if(known && model.Ids.Length==1) id=model.Ids[0];
                 // Offers may break an exact image tie only. No fallback to a different
                 // prototype, even with one offered ID or a plausible runner up.
-                if(known && model.Ids.Length>1 && offered!=null && best>=.93f && scores[winner]>=.82f)
+                if(known && model.Ids.Length>1 && best>=.93f && (scores[winner]>=.82f || edgeMatch || variant))
                 {
+                    reject=0;
                     foreach(int key in model.Ids)
                     {
-                        if(!offered.Contains(key)) continue;
-                        if(id!=0) {id=0;break;}
+                        if(offered==null || !offered.Contains(key)) continue;
+                        if(id!=0) {id=0;reject=1;break;}
                         id=key;
                     }
                 }
-                var hit=new Hit{X=(int)Math.Round(cx),Y=(int)Math.Round(cy),Size=(int)Math.Round(24*step),Score=best,Id=id};
+                if(local && (id==0 || !offered.Contains(id) || best<.93f || !edgeMatch)) return;
+                var hit=new Hit{X=(int)Math.Round(cx),Y=(int)Math.Round(cy),Size=(int)Math.Round(24*step),
+                    Score=best,Id=id,Reject=reject,Prototype=winner,Assisted=model.Ids.Length>1 || variant || local,Local=local};
                 for(int i=0;i<hits.Count;i++)
                 {
                     Hit other=hits[i];
                     if(Math.Max(Math.Abs(hit.X-other.X),Math.Abs(hit.Y-other.Y))>.43*Math.Max(hit.Size,other.Size)) continue;
                     if(other.Score>hit.Score) {var swap=other;other=hit;hit=swap;}
-                    if(hit.Id!=other.Id && hit.Score-other.Score<.012f) hit.Id=0;
+                    if(hit.Id!=other.Id && hit.Score-other.Score<.012f &&
+                        !(hit.Prototype==other.Prototype && other.Id==0 && other.Reject==4))
+                    {hit.Id=0;hit.Reject=2;}
                     hits[i]=hit;
                     return;
                 }
@@ -370,6 +634,89 @@ namespace HexDesk
                     if(gray[y*w+r]>=threshold || gray[y*w+r-1]>=threshold) sides++;
                 }
                 return sides>=28;
+            }
+
+            private static bool WasOffered(Model model,HashSet<int> offered)
+            {
+                foreach(int key in model.Ids) if(offered.Contains(key)) return true;
+                return false;
+            }
+
+            // Fit only the scale and centre from a neighbour. The missing icon has
+            // to win its own full-library comparison as well as a gradient test.
+            // No recursion: recovered icons never become anchors in the same frame.
+            private void Neighbourhood(IntPtr pixels,int stride,int top,int skip,
+                HashSet<int> offered,List<Hit> hits)
+            {
+                if(offered==null || offered.Count>64 || hits.Count==0 || hits.Count>8) return;
+                var candidates=new List<Model>();
+                foreach(var m in models)
+                {
+                    if(!WasOffered(m,offered)) continue;
+                    int count=0;
+                    foreach(int key in m.Ids) if(offered.Contains(key)) count++;
+                    if(count==1) candidates.Add(m);
+                }
+                if(candidates.Count==0) return;
+                int budget=8, anchors=hits.Count;
+                var cells=Masks[1];
+                var v=observed[1];
+                for(int index=0;index<anchors;index++)
+                {
+                    Hit anchor=hits[index];
+                    if(anchor.Id==0 || anchor.Score<.92f || anchor.Local) continue;
+                    double size=anchor.Size;
+                    for(int dir=0;dir<4;dir++)
+                    {
+                        int ux=dir==0?-1:dir==1?1:0,uy=dir==2?-1:dir==3?1:0;
+                        double px=anchor.X+1.14*size*ux,py=anchor.Y+1.18*size*uy;
+                        if(px<size*.46 || py<size*.46 || px>=w-size*.46 || py>=h-size*.46 ||
+                            (px>=w-unit*.23 && py>=h-unit*.10)) continue;
+                        bool taken=false;
+                        foreach(var h0 in hits)
+                            if(Math.Abs(h0.X-px)<size*.42 && Math.Abs(h0.Y-py)<size*.42)
+                            {taken=true;break;}
+                        if(taken) continue;
+                        // Skip flat or empty neighbours before estimating pose.
+                        int light=0;
+                        for(int j=-3;j<=3;j++)
+                        for(int i=-3;i<=3;i++)
+                            if(gray[(int)(py+j*size*.09)*w+(int)(px+i*size*.09)]>75) light++;
+                        if(light<3 || light>46) continue;
+                        if(--budget<0) return;
+                        double x=0,y=0,step=0;
+                        float peak=.76f;
+                        Model seed=null;
+                        for(int delta=-3;delta<=3;delta++)
+                        for(int cross=-1;cross<=1;cross++)
+                        for(int ds=-1;ds<=1;ds++)
+                        {
+                            double tx=px+size*(ux*delta*.05+uy*cross*.04);
+                            double ty=py+size*(uy*delta*.05+ux*cross*.04);
+                            double d=size*(1+.055*ds)/24;
+                            if(!ReadGrid(tx,ty,d)) continue;
+                            for(int j=0;j<cells.Length;j++) v[j]=full[cells[j]];
+                            if(!Normalize(v)) continue;
+                            foreach(var candidate in candidates)
+                            {
+                                float fit=Correlation(v,candidate.Template[1]);
+                                if(fit<=peak) continue;
+                                peak=fit; seed=candidate;x=tx;y=ty;step=d;
+                            }
+                        }
+                        if(seed==null) continue;
+                        double bx=x,by=y,bs=step;
+                        for(int i=-2;i<=2;i++)
+                        for(int j=-2;j<=2;j++)
+                        for(int k=-1;k<=1;k++)
+                        {
+                            double tx=bx+i*bs*.32, ty=by+j*bs*.32, d=bs*(1+.025*k);
+                            float fit=Fit(tx,ty,d,seed);
+                            if(fit>peak) {peak=fit;x=tx;y=ty;step=d;}
+                        }
+                        if(peak>=.92f) Confirm(x,y,step,pixels,stride,top,skip,offered,hits,true,true);
+                    }
+                }
             }
 
             internal void Scan(IntPtr pixels,int stride,int top,int skip,HashSet<int> offered,List<Hit> hits)
@@ -449,6 +796,7 @@ namespace HexDesk
                             Propose(left,up,right,down,count,pixels,stride,top,skip,offered,hits);
                     }
                 }
+                Neighbourhood(pixels,stride,top,skip,offered,hits);
             }
         }
 
@@ -460,7 +808,7 @@ namespace HexDesk
             return Math.Min(dx,dy)<=.32*s && Math.Max(dx,dy)>=.70*s && Math.Max(dx,dy)<=2.55*s;
         }
 
-        private static int[] Group(List<Hit> hits,out int ambiguous)
+        private static int[] Group(List<Hit> hits,int[] diagnostic,out int ambiguous)
         {
             // Find the single best connected row, column or grid. One distant hit,
             // repeated ID or unreadable slot cannot invalidate an independent cluster.
@@ -483,29 +831,41 @@ namespace HexDesk
                 group.Sort((a,b)=>b.Score.CompareTo(a.Score));
                 foreach(var h in group)
                 {
-                    if(h.Id==0 || !ids.Add(h.Id)) {ambiguous++;continue;}
+                    if(h.Id==0 || !ids.Add(h.Id))
+                    {
+                        diagnostic[h.Id==0?h.Reject:5]++;
+                        ambiguous++;
+                        continue;
+                    }
                     good.Add(h);
                 }
                 if(good.Count==0) continue;
                 if(good.Count>6 || (good.Count==1 && good[0].Score<.92f))
                 {
                     ambiguous+=good.Count;
+                    diagnostic[good.Count==1 ? 4 : 5]+=good.Count;
                     continue;
                 }
                 if(best==null || good.Count>best.Count)
                 {
-                    if(best!=null) ambiguous+=best.Count;
+                    if(best!=null) {ambiguous+=best.Count;diagnostic[5]+=best.Count;}
                     best=good;
                     tied=false;
                 }
                 else
                 {
                     ambiguous+=good.Count;
+                    diagnostic[5]+=good.Count;
                     if(good.Count==best.Count) tied=true;
                 }
             }
             if(best==null) return Empty;
-            if(tied) {ambiguous+=best.Count;return Empty;}
+            if(tied) {ambiguous+=best.Count;diagnostic[5]+=best.Count;return Empty;}
+            foreach(var slot in best)
+            {
+                if(slot.Assisted) diagnostic[6]++;
+                if(slot.Local) diagnostic[7]++;
+            }
             best.Sort((a,b)=>a.X==b.X ? a.Y.CompareTo(b.Y) : a.X.CompareTo(b.X));
             return best.ConvertAll(h=>h.Id).ToArray();
         }
@@ -519,6 +879,17 @@ namespace HexDesk
         internal static int[] Detect(IntPtr bgra,int width,int height,int stride,int[] offered,
             out int rawHits,out int ambiguous)
         {
+            int[] ignored;
+            return Detect(bgra,width,height,stride,offered,out rawHits,out ambiguous,out ignored);
+        }
+
+        // [0..5] shared without offer, shared with conflicting offers, close visual
+        // match, hue conflict, weak shape, layout/duplicate. Sum equals ambiguous.
+        // [6..7] accepted with offer assistance / local recovery (may overlap).
+        internal static int[] Detect(IntPtr bgra,int width,int height,int stride,int[] offered,
+            out int rawHits,out int ambiguous,out int[] diagnostics)
+        {
+            diagnostics=new int[8];
             rawHits=ambiguous=0;
             if(bgra.ToInt64()<65536 || height<640 || height>4320 || width<height*1.33 ||
                 width>height*2.7 || width>10000 || stride<width*4 || (long)height*stride>int.MaxValue)
@@ -537,9 +908,9 @@ namespace HexDesk
                 var hits=new List<Hit>(8);
                 region.Scan(bgra,stride,top,skip,history,hits);
                 rawHits=hits.Count;
-                return Group(hits,out ambiguous);
+                return Group(hits,diagnostics,out ambiguous);
             }
-            catch(Exception) {rawHits=ambiguous=0;return Empty;}
+            catch(Exception) {rawHits=ambiguous=0;Array.Clear(diagnostics,0,8);return Empty;}
         }
     }
 }

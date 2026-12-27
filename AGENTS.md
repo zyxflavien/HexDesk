@@ -24,11 +24,12 @@ if (Test-Path $vswhere) {
 
 ## 在新副本中安装
 
-仅在用户允许联网且有权使用相应数据时准备固定版。已有可信快照就离线构建。首次联网安装也会尝试在本机生成标准技能模板。数据来自 `lolveyra.cn` 的统计接口和 Riot Data Dragon，详见 [数据说明](DATA.md) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。不要下载或运行第三方游戏助手。
+仅在用户允许联网且有权使用相应数据时准备固定版。已有可信快照就离线构建。首次联网安装也会尝试在本机生成标准技能模板。数据来自 [ARAMKit](https://aramkit.cn/zh-CN) 的全分段、高分段公开汇总和 Riot Data Dragon，详见 [数据说明](DATA.md) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。不要下载或运行第三方游戏助手。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-if (-not (Test-Path -LiteralPath '.\cache\snapshot.json' -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath '.\cache\database\meta.json' -PathType Leaf) -or
+    -not (Test-Path -LiteralPath '.\cache\updater\catalog.json' -PathType Leaf)) {
     python -I -B tools/refresh.py --baseline
     if ($LASTEXITCODE -ne 0) { throw '数据准备失败，停止安装' }
     python -I -B tools/prepare_skills.py --fetch
@@ -38,7 +39,7 @@ if (-not (Test-Path -LiteralPath '.\cache\snapshot.json' -PathType Leaf)) {
 if ($LASTEXITCODE -ne 0) { throw '构建失败，保留原程序' }
 ```
 
-构建工具自动执行安装检查。若安装使用已有快照且没有 `cache/skills.bin`，可按[技能模板说明](DATA.md#技能图标)补齐后重建。客户端运行时离线。只有用户要求更新统计时才按 [DATA.md](DATA.md) 操作。下载失败或数据不一致时保留旧版，不要跳过校验、拼接数据或改写占比。
+构建工具自动执行安装检查。若安装使用已有快照且没有 `cache/skills.bin`，可按[技能模板说明](DATA.md#技能图标)补齐后重建。内置库可离线使用。程序默认每天检查一次 ARAMKit 数据，按用户偏好在「设置 → 自动更新数据」管理。手动更新点右下角的版本号。更新和回退均在下次启动时生效。下载失败或数据不一致时保留旧版，不要跳过校验、拼接数据或改写占比。
 
 ## 验证并交付
 
@@ -51,7 +52,7 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 "安装检查通过 $exe"
 ```
 
-- **失败时**　2 检查英雄和卡牌数据，3 检查同目录配置与 README，4 检查 x64 的 `HexCapture.dll` 及其依赖，5 检查 `arsenal` 目录。其他错误查看第一条失败提示。只报告必要且脱敏的信息。
+- **失败时**　核对 `out/database` 下的 `meta.json`、`all`、`high` 和 `out/updater` 是否齐备，再检查程序同目录配置、说明与 x64 的 `HexCapture.dll`。不要用旧版单分段文件补缺。只报告必要且脱敏的信息。
 - **通过后**　给用户实际 EXE 路径和一句操作说明「打开海斗助手，切回英雄联盟就行。默认全自动，无需绑定或按快捷键」。安装检查不验证显卡捕获、简体中文 OCR 或实际对局。不要声称实战已验证。
 - **隐私**　安装无需启动游戏、绑定窗口、抓图或读取战绩。不要上传画面、日志、用户目录、凭据、缓存、生成文件或编译产物。不得注入、读取游戏内存或模拟游戏输入。
 

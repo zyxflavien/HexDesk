@@ -276,7 +276,7 @@ namespace HexDesk
                             4 * style.Extra.Count(cards.ContainsKey);
                         c.Related.UnionWith(matched);
                         c.Related.UnionWith(style.Extra.Where(cards.ContainsKey));
-                        c.Notes.Add(string.Join("、",matched.Select(i=>cards[i]))+" · 快照套路「"+style.Name+"」");
+                        c.Notes.Add(string.Join("、",matched.Select(i=>cards[i]))+" · 路线参考「"+style.Name+"」");
                     }
                 }
                 foreach (var row in page.Links.Where(x=>cards.ContainsKey(x.Cards[0])))

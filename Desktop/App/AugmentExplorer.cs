@@ -52,7 +52,7 @@ namespace HexDesk
         private readonly Label cue;
         private readonly Button clear, open;
         private readonly Button[] rounds=new Button[5], minimums=new Button[3], headers=new Button[5];
-        private readonly Rows choices, results, partners, equipment;
+        private readonly Rows choices, results, partners;
         private readonly ToolTip help=new ToolTip { AutoPopDelay=10000 };
         private static readonly int[] Limits={0,1000,10000};
         private static readonly string[] Columns={"英雄","胜率","基准","差值","样本"};
@@ -63,14 +63,14 @@ namespace HexDesk
         private readonly List<Aug> cards=new List<Aug>();
         private readonly List<Aug> visibleCards=new List<Aug>();
         private readonly List<Observation> rows=new List<Observation>();
-        private readonly List<Link> pairs=new List<Link>(), items=new List<Link>();
+        private readonly List<Link> pairs=new List<Link>();
         private readonly Stat[] split=new Stat[5];
         private List<Aug> source;
         private Aug active;
         private Observation selected;
         private int round, threshold=1, order=4;
         private bool descending=true, arranging;
-        private int leftWidth, middleWidth, detailWidth, listTop, band, line, pairTop, itemTop;
+        private int leftWidth, middleWidth, detailWidth, listTop, band, line, pairTop;
         private readonly int[] edges=new int[6];
 
         internal AugmentExplorer()
@@ -83,7 +83,7 @@ namespace HexDesk
                 Write(e.Graphics,"海克斯",Box(14,3,leftWidth-70,42),Ink.Text,17,true);
                 Write(e.Graphics,visibleCards.Count.ToString(Inv),Box(leftWidth-64,5,50,40),Soft,14,false,true);
             };
-            help.SetToolTip(sidebar,"优先展示有更多英雄同时收录双卡与装备搭配的海克斯，同数按全轮样本量排列。");
+            help.SetToolTip(sidebar,"优先展示有更多英雄收录双卡的海克斯，同数按全轮样本量排列。");
             searchBox=Add(sidebar,new Canvas { BackColor=Stroke, Cursor=Cursors.IBeam });
             searchBox.Paint+=(s,e)=> {
                 var g=e.Graphics;
@@ -149,7 +149,6 @@ namespace HexDesk
             detail=Add(this,new Canvas());
             detail.Paint+=(s,e)=>DrawDetail(e.Graphics);
             partners=LinkRows(pairs,"双卡组合","暂无该英雄的双卡记录");
-            equipment=LinkRows(items,"关联装备","暂无该英雄的关联装备");
             open=Btn(detail,"查看英雄  ›",()=> {
                 if(selected!=null) HeroRequested?.Invoke(selected.Hero.Id);
             });
@@ -216,6 +215,19 @@ namespace HexDesk
             return index[stage]=data;
         }
 
+        internal void RefreshRank()
+        {
+            if(source==null)return;
+            int id=active?.Id??0, hero=selected?.Hero.Id??0;
+            EnsureData();
+            var card=visibleCards.Find(a=>a.Id==id);
+            if(card==null)return;
+            PickCard(card);
+            var prior=rows.Find(r=>r.Hero.Id==hero);
+            if(prior!=null) { SelectRow(prior);Reveal(results,rows.IndexOf(prior)); }
+            Reveal(choices,visibleCards.IndexOf(card));
+        }
+
         private void EnsureData()
         {
             if(open==null || ReferenceEquals(source,Book.Augments)) return;
@@ -224,16 +236,9 @@ namespace HexDesk
             foreach(var a in Book.Augments) names.Add(a.Id,a);
             var all=Index(0);
             var coverage=names.Keys.ToDictionary(k=>k,k=>0);
-            // Count heroes with both types of observed links. Fetch direct
-            // links in one batch per hero and ignore all three-item routes.
-            int[] ids=names.Keys.ToArray();
             foreach(var hero in Book.Heroes)
-            {
-                var paired=new HashSet<int>();
-                foreach(var pair in Book.Pairs(hero.Id)) { paired.Add(pair.First); paired.Add(pair.Second); }
-                foreach(int id in Book.Builds(hero.Id,ids).Select(r=>r.AugmentId).Distinct())
-                    if(paired.Contains(id) && coverage.ContainsKey(id)) coverage[id]++;
-            }
+                foreach(int id in Book.Pairs(hero.Id).SelectMany(p=>new[]{p.First,p.Second}).Distinct())
+                    if(coverage.ContainsKey(id)) coverage[id]++;
             cards.AddRange(names.Values.OrderByDescending(a=>coverage[a.Id])
                 .ThenByDescending(a=>all.ContainsKey(a.Id)?all[a.Id].Sum(r=>(long)r.Card.Count):0)
                 .ThenBy(a=>a.Id));
@@ -302,7 +307,7 @@ namespace HexDesk
         private void SelectRow(Observation row)
         {
             selected=row;
-            pairs.Clear(); items.Clear();
+            pairs.Clear();
             Array.Clear(split,0,split.Length);
             if(selected!=null)
             {
@@ -314,12 +319,10 @@ namespace HexDesk
                     int other=pair.First==id?pair.Second:pair.First;
                     pairs.Add(new Link { Name=CardName(names[other]),Win=pair.Win,Count=pair.Count,Pick=pair.Pick });
                 }
-                foreach(var item in Book.Builds(hero,new[]{id}).Where(r=>r.AugmentId==id).OrderByDescending(r=>r.Count))
-                    items.Add(new Link { Name=item.Items,Count=item.Count,Win=item.Win,Pick=item.Pick });
             }
-            partners.RefreshRows(pairs.Count); equipment.RefreshRows(items.Count);
+            partners.RefreshRows(pairs.Count);
             open.Enabled=selected!=null;
-            partners.Visible=equipment.Visible=open.Visible=selected!=null;
+            partners.Visible=open.Visible=selected!=null;
             detail.Invalidate(); results.Invalidate();
         }
 
@@ -413,12 +416,8 @@ namespace HexDesk
                 band=Math.Min(84,62+(h-458)/7);
                 line=Math.Min(36,23+(h-458)/12);
                 pairTop=band+30+4*line+6;
-                int space=h-54-pairTop-60;
-                int linkHeight=Math.Min(52,space/3);
-                int a=Math.Max(1,(space/linkHeight+1)/2);
-                itemTop=pairTop+30+a*linkHeight;
-                FitList(partners,0,pairTop+30,dh,a*linkHeight,linkHeight);
-                FitList(equipment,0,itemTop+30,dh,space-a*linkHeight,linkHeight);
+                int space=h-54-pairTop-30;
+                FitList(partners,0,pairTop+30,dh,space,Math.Max(32,Math.Min(52,space/3)));
                 sidebar.Invalidate(); table.Invalidate(); detail.Invalidate();
                 if(selected!=null) Reveal(results,rows.IndexOf(selected));
                 if(active!=null) Reveal(choices,visibleCards.IndexOf(active));
@@ -535,7 +534,6 @@ namespace HexDesk
                 Write(g,SampleLabel(stat.Count),Box(w-78,y,64,line),stat.Count<1000?Gold:Soft,12,false,true);
             }
             Heading(g,pairTop,"双卡组合","全轮 · 联合胜率");
-            Heading(g,itemTop,"关联装备","全轮 · 联合胜率");
         }
     }
 }

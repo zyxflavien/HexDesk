@@ -1,19 +1,12 @@
 """Build the offline desktop book from the local HexDesk snapshot. Python stdlib only."""
 from collections import Counter
-from datetime import date
 from hashlib import sha256
 from io import BytesIO
 import json
-from pathlib import Path
 import re
 import struct
-import tempfile
-import unicodedata
 
-ROOT = Path(__file__).resolve().parent
-CACHE = ROOT.parents[1] / "cache"
-ASSETS = ROOT / "assets"
-MAGIC = b"HEXBOOK3"
+MAGIC = b"HEXBOOK2"
 RARITY = {"kSilver": 1, "kGold": 2, "kPrismatic": 3}
 
 # Local search vocabulary only. Do not use aliases to infer a statistical match.
@@ -44,7 +37,7 @@ ALIASES = {
 
 def require(ok, detail):
     if not ok:
-        raise ValueError(f"Invalid snapshot: {detail}")
+        raise ValueError("Invalid book data")
 
 
 def read(path):
@@ -94,40 +87,8 @@ class Writer(BytesIO):
             self.num(value)
 
 
-def card_features(augs):
-    """Derive uncommon two-character cues and icon groups from local data only."""
-    ignore = set("""
-        你的 你会 你在 你有 为你 使你 你对 你所 当你 你将 一个 一名 一次 每次 获得 提供
-        造成 伤害 魔法 物理 增加 提升 持续 时间 生命 命值 护甲 攻击 速度 技能 急速 额外 敌人 敌方 英雄
-        目标 友方 队友 敌军 己方 减少 法术 冷却 期间 当前 数值 对局 任务 奖励 进度 层数 层时
-        最高 如果 触发 效果 这个 该效 所有 每秒 可以 并且 并对 同时 以及 其中 这些 变为 成为
-    """.split())
-    cues, groups, counts = {}, {}, Counter()
-    for key in sorted(augs):
-        card = augs[key]
-        icon = card.get("icon") or key
-        groups.setdefault(icon, key)
-        title = unicodedata.normalize("NFKC", card["name"])
-        text = unicodedata.normalize("NFKC", card["description"] or "").replace(title, " ")
-        text = re.sub("当前对局数值|当前任务进度|所选技能|随等级变化", " ", text)
-        cues[key] = {run[i:i+2] for run in re.findall(r"[\u3400-\u9fff]+", text)
-                     for i in range(len(run)-1)} - ignore
-        counts.update(cues[key])
-    for key, card in augs.items():
-        pairs = "".join(sorted(t for t in cues[key] if counts[t] <= 8)).encode("utf-8")
-        require(len(pairs) <= 8192, "card terms")
-        yield key, (groups[card.get("icon") or key], pairs)
-
-
-def build(cache=CACHE):
-    meta = read(cache / "snapshot.json")
-    require(re.fullmatch(r"[a-f0-9]{64}", meta["version"]), "version")
-    require(re.fullmatch(r"\d+\.\d+(?:\.\d+)?", meta["patch"]), "patch")
-    require(date.fromisoformat(meta["date"]).isoformat() == meta["date"], "date")
-    src = cache / meta["version"]
-    heroes = index(read(src / "heroes.json"))
-    augs = index(read(src / "augments.json"))
-    items = index(read(src / "items.json"))
+def build(meta, src, heroes, augs, items, pages):
+    """Compile a single validated segment using local static Riot assets."""
     riot = {int(v["key"]): v for v in read(src / "champion-riot.json")["data"].values()}
     require(set(heroes) == set(riot), "hero and portrait lists differ")
 
@@ -146,20 +107,15 @@ def build(cache=CACHE):
         book.write(png)
 
     book.num(len(augs))
-    features = dict(card_features(augs))
     for aid, aug in augs.items():
         book.num(aid)
         book.string(aug["name"])
         book.num(RARITY[aug["rarity"]])
-        group, pairs = features[aid]
-        book.num(group)
-        book.num(len(pairs))
-        book.write(pairs)
 
     book.num(len(heroes))
     seen = set()
     for hid, hero in heroes.items():
-        detail = read(src / f"{hid}.json")
+        detail = pages[hid]
         require(detail["id"] == hid and all(detail["hero"][k] == hero[k]
                 for k in ("name", "title", "sampleCount", "winRate", "pickRate")), hid)
         book.num(hid)
@@ -253,22 +209,3 @@ def build(cache=CACHE):
 
     data = book.getvalue()
     return MAGIC + sha256(data).digest() + data, counts
-
-
-def main(output=ASSETS):
-    data, counts = build()
-    output.mkdir(exist_ok=True)
-    target = output / "book.bin"
-    if not target.exists() or target.read_bytes() != data:
-        with tempfile.NamedTemporaryFile(dir=output, delete=False) as temp:
-            temp.write(data)
-        try:
-            Path(temp.name).replace(target)
-        finally:
-            Path(temp.name).unlink(missing_ok=True)
-    print("assets/book.bin", len(data), "bytes", sha256(data).hexdigest())
-    print(dict(counts))
-
-
-if __name__ == "__main__":
-    main()

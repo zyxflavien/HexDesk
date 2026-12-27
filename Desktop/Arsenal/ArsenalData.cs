@@ -113,19 +113,21 @@ namespace HexDesk
         }
 
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
-        private readonly Dictionary<int, string> pages = new Dictionary<int, string>();
+        private Dictionary<int, string> pages = new Dictionary<int, string>();
         private readonly Dictionary<int, Bitmap> sheets = new Dictionary<int, Bitmap>();
-        private readonly string root;
-        private readonly Index catalog;
-        private readonly Dictionary<int, Gear> gear;
-        private readonly Dictionary<int, Aug> cards;
-        private readonly Dictionary<int, Effect> effects;
+        private string root;
+        private Index catalog;
+        private Dictionary<int, Gear> gear;
+        private Dictionary<int, Aug> cards;
+        private Dictionary<int, Effect> effects;
         private Page page;
         // Borrowed by GearPlanner during a single UI-thread Build, after a successful Select.
         internal Page CurrentPage { get { return page; } }
         private HashSet<int> owned;
         private List<Combo> pairs;
         private Dictionary<int, Stat> stats;
+
+        internal ArsenalData(ArsenalData source) { UseSource(source); }
 
         internal ArsenalData(string root)
         {
@@ -148,6 +150,17 @@ namespace HexDesk
             effects = catalog.Effects.ToDictionary(x => x.Id);
             if (!cards.Keys.All(effects.ContainsKey) || !Book.Heroes.All(x => pages.ContainsKey(x.Id)))
                 throw new InvalidDataException("离线条目缺失");
+        }
+
+        // A control retains this provider. Only its immutable source changes.
+        // Never share a selected page, calculated stats or a disposable sheet.
+        internal void UseSource(ArsenalData other)
+        {
+            foreach(var sheet in sheets.Values) sheet?.Dispose();
+            sheets.Clear();
+            root=other.root; catalog=other.catalog; pages=other.pages;
+            gear=other.gear; cards=other.cards; effects=other.effects;
+            page=null; pairs=null; stats=null; owned=null;
         }
 
         internal bool IsComplete()
@@ -340,10 +353,10 @@ namespace HexDesk
         {
             foreach (var s in page.Styles)
             {
-                var entry = new Entry { Title = s.Name, Sub = "快照  ·  " + Names(s.Core),
+                var entry = new Entry { Title = s.Name, Sub = "推导  ·  " + Names(s.Core),
                     Icons = s.Main.Take(1).ToArray(),
                     Match = s.Core.Count(owned.Contains) * 10 + s.Extra.Count(owned.Contains) };
-                entry.Add(s.Name + "  ·  快照套路", Kind.Heading);
+                entry.Add(s.Name + "  ·  路线参考", Kind.Heading);
                 if (s.Badge.Length > 0)
                     entry.Add("原标注「" + s.Badge + "」", s.Badge == "局内推荐" ? Kind.Highlight : Kind.Warn);
                 entry.Add("资料条目，未提供整套胜率。装备为候选池。", Kind.Muted);
@@ -365,7 +378,7 @@ namespace HexDesk
             var plan = new Entry { Title = "推导 · " + example.Group.Name + " 出装示例",
                 Sub = "按样本量组合，无整套胜率", Icons = route.Items };
             plan.Add(plan.Title, Kind.Heading);
-            if (page.Styles.Length == 0) plan.Add("这位英雄暂无快照套路。", Kind.Warn);
+            if (page.Styles.Length == 0) plan.Add("暂无与具体海克斯联动的路线。", Kind.Warn);
             plan.Add("取样本量最大的核心路线，分别列出该路线下最常见的出门装、鞋子和后续单件。各项来自独立汇总，未统计整套胜率。", Kind.Muted);
             Choices(plan, "出门装", MostCommon(route.Starts));
             plan.Add("核心装备", Kind.Section);

@@ -15,7 +15,8 @@ namespace HexDesk
         private const int Left = 38, W = 272, H = 112;
         private const int Fine = 8, Cells = Fine * Fine - 4;
         private static readonly int[] Empty = new int[0];
-        private static readonly Lazy<Icon[]> Library = new Lazy<Icon[]>(Load, true);
+        internal static void RefreshCatalog() { Library=new Lazy<Icon[]>(Load,true); }
+        private static Lazy<Icon[]> Library = new Lazy<Icon[]>(Load, true);
 
         private sealed class Index { public Entry[] Equipment { get; set; } }
         private sealed class Entry
@@ -45,7 +46,7 @@ namespace HexDesk
         {
             try
             {
-                string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "arsenal");
+                string dir = RankData.Arsenal;
                 string path = Path.Combine(dir, "arsenal.dat");
                 if (!File.Exists(path) || new FileInfo(path).Length > 16*1024*1024) return null;
                 string line;

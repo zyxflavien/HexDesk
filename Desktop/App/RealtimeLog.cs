@@ -39,7 +39,8 @@ namespace HexDesk
         internal InventoryState HudState;
         internal bool HudScanned,HudChecked;
         internal int HudRaw,HudAmbiguous,HudOffered,HudText,HudEvidence,HudAdded;
-        internal int[] HudIds,HudCounts;
+        internal int[] HudIds,HudCounts,HudDiagnostics,HudBeforeFilter;
+        internal HudFilter[] HudFilters;
         internal SelfEvidence Source;
         internal int SkillSlots;
         internal double SkillScore,SkillMargin;
@@ -84,6 +85,16 @@ namespace HexDesk
                 fields["hudOffered"]=HudOffered;
                 fields["hudRawHits"]=HudRaw;
                 fields["hudAmbiguous"]=HudAmbiguous;
+                if(HudScanned && HudChecked && HudDiagnostics!=null && HudDiagnostics.Length==8 &&
+                    HudDiagnostics.All(n=>n>=0 && n<=64) && HudDiagnostics.Take(6).Sum()==HudAmbiguous)
+                    fields["hudDiagnostics"]=HudDiagnostics;
+                if(HudScanned && HudChecked && HudBeforeFilter!=null && HudFilters!=null &&
+                    HudBeforeFilter.Length<=6 && HudBeforeFilter.Length==HudFilters.Length &&
+                    HudFilters.All(v=>Enum.IsDefined(typeof(HudFilter),v)))
+                {
+                    fields["hudBeforeFilter"]=HudBeforeFilter;
+                    fields["hudFilters"]=HudFilters.Select(v=>v.ToString()).ToArray();
+                }
                 fields["hudTextCount"]=HudText;
                 fields["hudCandidates"]=HudIds;
                 fields["hudVotes"]=HudCounts;
@@ -375,7 +386,7 @@ namespace HexDesk
             if(fault)logSwitch.ForeColor=Gold;
             logStatus.ForeColor=fault || (on && dropped>0)?Gold:on?Mint:Soft;
             logStatus.Text=fault?(mode==LogState.WriteFailed?"写入失败 · 点异常关":"设置异常 · 点异常关"):
-                on?(dropped>0?"已丢弃 "+dropped+" 条":"本机日志 · 跨局"):"计数解绑清空";
+                on?(dropped>0?"已丢弃 "+dropped+" 条":"实时日志已开"):"实时日志已关";
             if(fault) Say("日志已停写。无法确认关闭设置已保存，请检查目录权限或空间，点「实时日志」重试关闭。");
             else if(on) Say("实时日志已开，跨局和重启有效。仅本机保留结构化记录，不保存画面或文字原文。");
             else if(!first && mode==LogState.Off) Say("实时日志已关。已写入的记录仍保留在本机。");
@@ -476,6 +487,12 @@ namespace HexDesk
                 {
                     e.HudState=f.HudState;e.HudScanned=f.HudScanned;e.HudChecked=f.HudChecked;
                     e.HudRaw=f.HudRaw;e.HudAmbiguous=f.HudAmbiguous;e.HudOffered=f.HudOffered.Length;
+                    e.HudDiagnostics=f.HudDiagnostics.ToArray();
+                    if(f.HudBeforeFilter.Length<=6 && f.HudBeforeFilter.All(id=>Book.Augments.Any(c=>c.Id==id)))
+                    {
+                        e.HudBeforeFilter=f.HudBeforeFilter.ToArray();
+                        e.HudFilters=f.HudFilters.ToArray();
+                    }
                     e.HudIds=f.HudIds.Take(Book.MaxOwned).ToArray();
                     e.HudCounts=f.HudCounts.Take(Book.MaxOwned).ToArray();
                     e.HudText=f.HudText;e.HudEvidence=f.HudEvidence;e.HudAdded=f.HudAdded;

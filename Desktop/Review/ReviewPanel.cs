@@ -255,7 +255,7 @@ namespace HexDesk
                 tabs[i].ForeColor = i == page ? Mint : Muted;
             }
             Notice(new[] {
-                "公开快照  " + Book.Patch + "  ·  " + Book.Date + "    胜率与出场率为历史汇总，样本少时请谨慎参考。",
+                "ARAMKit  " + Book.Patch + "  ·  " + Book.Date + "    胜率与出场率为历史汇总，样本少时请谨慎参考。",
                 "仅手记可见信息。队伍标签由你指定，阵容随本局保存，未保存时只留在当前窗口。",
                 "仅点击保存时写入本机。填写的卡牌与装备按原文存档，顶部英雄变化不会改写草稿。",
                 "个人记录 · 胜率只计胜负局。用空格隔开多个名称，全部字段支持模糊查询。导出含代号和笔记。"
@@ -332,6 +332,14 @@ namespace HexDesk
             e.Graphics.DrawImage(icon, e.CellBounds.Left + U(3), e.CellBounds.Top +
                 (e.CellBounds.Height - edge) / 2, edge, edge);
             e.Handled = true;
+        }
+
+        internal void RefreshRank()
+        {
+            foreach(var h in Book.Heroes) heroes[h.Id]=h;
+            BuildPool();
+            BuildBench();
+            reference.Text="分段已切换，请重新对比当前出装。";
         }
 
         void BuildPool()

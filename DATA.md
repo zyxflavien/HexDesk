@@ -1,46 +1,28 @@
-# 构建前准备数据
+# 数据准备与更新
 
-桌面程序从本地资源包读取统计。数据准备是独立的构建步骤，程序启动、切换窗口和进入游戏都不会触发网络更新。
+日常使用只需双击「一键安装.cmd」。安装后在助手右下角点 **ARAMKit 版本号 → 更新数据**。下次启动载入通过校验的双分段数据。没有可用的上个版本时，面板只显示更新按钮。有上个版本时点对应的版本号即可切回。默认每 24 小时检查一次，可在设置中关闭。
 
-## 方式一 · 使用已有快照
+## 数据从哪里来
 
-在仓库根目录创建 `cache`，只放入来源可信、你有权使用的同一版数据。下表中的 `<version>` 是索引指定的版本目录名。所有 JSON 使用 UTF-8。
+- 统计、分段、中文海克斯和物品目录来自 [ARAMKit](https://aramkit.cn/zh-CN)。[公开索引](https://data.aramkit.cn/data/versions.json) 提供版本、数据日期和分段场次。具体高分段门槛未核实。引用数据请注明来源，并遵守[使用条款](https://aramkit.cn/zh-CN/terms)。
+- 选人胜率、分轮海克斯、双卡与出装取同一版本、同一分段。基础出装按 filtered 路线整理。卡片与装备的搭配建议按机制和真实路线推导，缺少相应联合统计时不显示联合胜率。
+- 英雄、装备和技能的静态资料与图集来自 [Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon)。本仓库只提供生成工具，数据与图片不随源码发布。详见[第三方声明](THIRD_PARTY_NOTICES.md)。
 
-| 相对路径 | 内容 |
-| --- | --- |
-| `cache/snapshot.json` | `version` 为 64 位小写十六进制目录名，`patch` 为游戏版本，`date` 为 YYYY-MM-DD |
-| `cache/<version>/heroes.json` | 英雄目录，包含数字 ID、名称、称号及汇总指标 |
-| `cache/<version>/augments.json` | 强化符文目录，包含 ID、名称、稀有度及描述 |
-| `cache/<version>/items.json` | 装备目录，ID 与同版本装备数据对应 |
-| `cache/<version>/<heroId>.json` | 每位英雄的分轮统计、双卡、出装、装备关联和流派 |
-| `cache/<version>/champion-riot.json`、`item-riot.json` | 同版本中文 Data Dragon 元数据 |
-| `cache/<version>/champion*.png`、`item*.png` | 与元数据中 sprite 名称和坐标一致的图集 |
+## 首次构建
 
-英雄详情中的 `all` 和 `stages` 分别描述汇总及四个常规轮次。`pairs` 对应成对的强化符文，`itemLinks` 对应强化符文和单件装备，`builds.archetypes` 保存核心路线，`combos` 描述流派。概率字段为 0 到 1，样本数字段为正整数。具体字段与交叉引用检查见 [数据编译器](Desktop/Data/prepare.py)、[装备编译器](Desktop/Arsenal/prepare.py) 和 [装备目录生成器](tools/prepare_gear.py)。
-
-## 方式二 · 手动检查和下载
-
-如果你有权使用对应来源，可从仓库根目录运行独立更新工具。首次构建建议选择固定版本。它直接请求 16.24（2026-12-25）的指定快照，不依赖当前版本索引。数据由第三方托管，历史版本可能下线。
+在完整解压的源码根目录执行下列命令。准备首装数据需要网络、Python 3.10+ 和相应的使用权限，首次可能需要几分钟。已有完整的双分段缓存可直接运行最后一条命令。
 
 ```powershell
 python -I -B tools/refresh.py --baseline
+if ($LASTEXITCODE -ne 0) { throw '数据准备失败' }
+.\Desktop\build.cmd
 ```
 
-如需了解当前版本，下面的命令只查询远端索引，不下载整套数据。
+最初的基线为 ARAMKit 16.24 与 Riot 16.24.1。安装缓存为 `cache/database/` 和 `cache/updater/`，与旧版单分段缓存不通用。请复用完整缓存，勿高频刷新。新版本变化超出当前程序支持的英雄、海克斯或装备范围时，先保留现有版本，等待适配。
 
-```powershell
-python -I -B tools/refresh.py --check
-```
+首次下载中断后，重新运行首装命令会复用已下载的文件。需要排查时，`python -I -B tools/refresh.py --check` 只查上游版本，`python -I -B tools/refresh.py --download` 准备可兼容的新版构建缓存，随后需重新构建。日常更新可直接用助手里的按钮。
 
-要切换到上游当前版，单独运行以下命令。若出装样本与占比不一致，工具会拒绝切换。首次构建遇到这种情况时，可改用上面的固定版或本机已有的合规快照。
-
-```powershell
-python -I -B tools/refresh.py --download
-```
-
-该工具向 `lolveyra.cn` 请求公开统计索引及版本化 JSON，向 `ddragon.leagueoflegends.com` 请求相应的中文元数据及图集。请求会向数据提供方暴露正常连接所需的网络信息。无需登录游戏账号。不要把本机画面、凭据或战绩传给数据源。
-
-只比较日期可能遗漏同日修订，核对时也要看版本目录标识。下载后需要重新构建才会影响客户端。遇到来源不可用、格式变动或校验失败时，不要混合不同版本的文件。保留上一份能工作的程序目录和数据。
+运行时的本地更新保存在 `%LOCALAPPDATA%\HexDesk\ARAMKit`。更新器用本机 Python 请求公开索引和必要数据，校验两档文件并试读后才切换。没有 Python 时可继续使用本地库。自动更新只处理数据，程序和识别模板需单独升级。
 
 ## 技能图标
 
@@ -55,21 +37,12 @@ python -I -B tools/prepare_skills.py --fetch
 
 ## 可选 · 海克斯图标识别
 
-默认安装能按标题和说明识别候选卡，也能识别底部装备。要增加卡面图标比对和底部已选海克斯识别，请先准备一整套同版、你有权使用的方形 PNG 或 WebP 图标。以 `cache/<version>/` 为起点，按 `augments.json` 中每个 `icon` 的路径放置文件，例如 `icons/文件名.webp`。更新工具不会下载这些图标。
-
-安装 Pillow 9.1 或更新版本后，在仓库根目录运行以下命令，再按下节重新编译。
+如需卡片和底部海克斯图标比对，在安装了 Pillow 9.1 或更新版本的 Python 环境中执行下列命令。请先准备好首装缓存。下载工具只读取 ARAMKit 的公开图标。已有对应图标时可省去 `--fetch`，脚本从 `cache/icons/` 读取以原始文件名保存的图标。
 
 ```powershell
-python -B tools/prepare_icons.py
+python -B tools/prepare_icons.py --fetch
+if ($LASTEXITCODE -ne 0) { throw '图标未就绪' }
+.\Desktop\build.cmd
 ```
 
-生成的 `Desktop/Portrait/LocalIcons.cs` 仅供本机使用。更换快照时重新生成，或将它移出源码树后再构建。相同或极相似的图标会保留为一组。只有图像证据足够强且本局候选能唯一对应时，才会使用组内的具体海克斯。无法区分时请手动补记。
-
-## 编译与更新
-
-1. 在 Windows x64 安装 Python 3.10+、.NET Framework 4.8 及其开发工具、Visual Studio Build Tools 的 MSVC x64、Roslyn、Windows SDK 和 C++/WinRT。
-2. 从仓库根目录执行 `.\Desktop\build.cmd`。构建脚本本身不需要联网。
-3. 成功后保留整个 `Desktop\out` 目录，运行其中的 `海斗助手.exe`，核对窗口下方的快照版本与日期。
-4. 新版数据不适用时，使用保留的旧程序目录。回退不会替你更改本地战绩文件。
-
-源码许可及数据使用边界见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+生成的 `Desktop/Portrait/LocalIcons.cs` 仅供本机使用。相同图案可能对应多张海克斯，遇到无法区分的卡片可按轮补记。未生成图标模板也能使用文字识别。

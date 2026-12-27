@@ -6,7 +6,7 @@ for /f "tokens=2 delims=:" %%C in ('chcp') do set "OLDCP=%%C"
 chcp 65001 >nul
 set "MSG0=海斗助手  ·  请保持此窗口打开，完成后会提示你。"
 set "MSG1=[1/3] 正在检查电脑上的工具…"
-set "MSG2=[2/3] 正在联网下载并校验固定版本的资料，首次准备可能需要几分钟…"
+set "MSG2=[2/3] 正在联网准备 ARAMKit 全分段和高分段数据，首次可能需要几分钟…"
 set "MSG3=正在准备可选的英雄技能图标…"
 set "MSG4=技能图标未能准备好，继续安装。头像识别和手选英雄仍可使用。"
 set "MSG5=[2/3] 已找到本地资料，本次不下载。"
@@ -47,11 +47,12 @@ if not defined VSINSTALLDIR goto novs
 "%PY%" -I -B -c "import os,sys,pathlib; p=pathlib.Path(os.environ['VSINSTALLDIR']); sys.exit(0 if p.is_absolute() and (p/'Common7/Tools/VsDevCmd.bat').is_file() and (p/'MSBuild/Current/Bin/Roslyn/csc.exe').is_file() and any(q.is_file() for q in p.glob('VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe')) else 1)" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto novs
 
-if exist "cache\snapshot.json" goto cached
+if exist "cache\database\meta.json" if exist "cache\updater\catalog.json" goto cached
 echo %MSG2%
 "%PY%" -I -B tools\refresh.py --baseline >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto downloadfailed
-if not exist "cache\snapshot.json" goto downloadfailed
+if not exist "cache\database\meta.json" goto downloadfailed
+if not exist "cache\updater\catalog.json" goto downloadfailed
 echo %MSG3%
 if not exist "tools\prepare_skills.py" goto noskills
 "%PY%" -I -B tools\prepare_skills.py --fetch >nul 2>&1

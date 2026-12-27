@@ -4,7 +4,6 @@ import os
 import stat
 import tempfile
 from pathlib import Path
-import runpy
 import shutil
 import subprocess
 import sys
@@ -74,7 +73,8 @@ def build_client(output):
             "System.IO.Compression System.IO.Compression.FileSystem")
     command = [compiler, "/nologo", "/target:winexe", "/main:HexDesk.Program", "/platform:x64",
                "/langversion:7.3", "/codepage:65001", "/optimize+", "/deterministic+",
-               "/win32manifest:App/app.manifest", "/out:" + str(output / EXE)]
+               "/win32manifest:App/app.manifest", "/resource:obj/updater.sha,HexDesk.Updater",
+               "/out:" + str(output / EXE)]
     command.extend("/r:" + lib + ".dll" for lib in refs.split())
     for module in MODULES:
         sources = sorted((DESKTOP / module).glob("*.cs"))
@@ -86,18 +86,75 @@ def build_client(output):
     shutil.copyfile(DESKTOP / "README.md", output / "README.md")
 
 
+def install_database():
+    # Import the checked-in validators only. No path in the cache is on sys.path.
+    sys.path.insert(0, str(ROOT / "tools"))
+    import refresh
+
+    cache = ROOT / "cache"
+    database = cache / "database"
+    updater = cache / "updater"
+    data_names = refresh.DATA_FILES | {"meta.json"}
+    modules = {"akarsenal.py", "akbook.py", "akgear.py", "aknet.py", "sync.py"}
+    static_names = {"catalog.json"} | {"catalog/" + name for name in refresh.STATIC_FILES}
+    refresh.sync.regular(cache, True)
+    if refresh.verify_tree(database, data_names) != data_names or not static_names <= refresh.verify_tree(
+            updater, static_names | modules):
+        raise SystemExit("Missing ARAMKit data. Run tools/refresh.py --baseline first.")
+
+    # Use an explicit allowlist in both directions. The cached copies of Python
+    # files are never executed or distributed, even on a fully offline build.
+    refresh.verify_tree(OUT / "database", data_names)
+    refresh.verify_tree(OUT / "updater", static_names | modules)
+    refresh.sync.regular(refresh.SOURCE, True)
+    payload = {}
+    for name in modules:
+        data = refresh.read(refresh.SOURCE / name, 1_000_000)
+        if not data.strip():
+            raise SystemExit(f"Empty updater module: {name}")
+        compile(data, name, "exec")
+        payload["updater/" + name] = data
+    for name in data_names:
+        payload["database/" + name] = refresh.read(database / name, 32_000_000)
+    for name in static_names:
+        payload["updater/" + name] = refresh.read(updater / name)
+
+    # Revalidate the exact bytes about to be installed before touching output.
+    with tempfile.TemporaryDirectory(dir=DESKTOP / "obj") as staging:
+        stage = Path(staging)
+        for name, data in payload.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        meta = refresh.decode(payload["database/meta.json"])
+        version = dict(version=meta["patch"], dataDate=meta["date"], dataPath="data/" + meta["key"],
+                       allMatches=meta["allMatches"], highMatches=meta["highMatches"])
+        if not refresh.verified_catalog(stage / "updater") or not refresh.verified_database(stage / "database", version):
+            raise SystemExit("Invalid ARAMKit database or catalog. Run tools/refresh.py --baseline.")
+    # Bind this build to the distributed updater scripts and its catalog manifest.
+    names = sorted(modules) + ["catalog.json"]
+    signature = b"".join(hashlib.sha256(payload["updater/" + name]).digest() for name in names)
+    refresh.replace_file(DESKTOP / "obj/updater.sha", signature)
+    for name, data in payload.items():
+        path = OUT / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        refresh.replace_file(path, data)
+
+
 def main():
-    if not (ROOT / "cache/snapshot.json").is_file():
-        raise SystemExit("Missing cache/snapshot.json. See DATA.md in the project root.")
     if not os.environ.get("VSINSTALLDIR") or not os.environ.get("VCToolsInstallDir"):
         raise SystemExit("Run Desktop/build.cmd with Visual Studio C++ Build Tools installed.")
-    subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/prepare_gear.py"], cwd=ROOT, check=True)
     work = DESKTOP / "obj"
-    work.mkdir(exist_ok=True)
-    OUT.mkdir(exist_ok=True)
+    for folder in (work, OUT, OUT / "assets"):
+        folder.mkdir(exist_ok=True)
+        if folder.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise SystemExit("Build directories cannot be links.")
     os.environ["TEMP"] = os.environ["TMP"] = str(work)
-    runpy.run_path(str(DESKTOP / "Data/prepare.py"))["main"](OUT / "assets")
-    runpy.run_path(str(DESKTOP / "Arsenal/prepare.py"))["build"](OUT / "arsenal")
+    try:
+        install_database()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, SyntaxError) as error:
+        raise SystemExit("Data or updater validation failed. Run tools/refresh.py --baseline.") from error
+    subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/prepare_gear.py"], cwd=ROOT, check=True)
     install_skills()
     build_capture(OUT, work)
     build_client(OUT)

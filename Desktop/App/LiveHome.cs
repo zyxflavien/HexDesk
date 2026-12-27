@@ -19,7 +19,7 @@ namespace HexDesk
         private readonly Dictionary<int, Aug> cards = Book.Augments.ToDictionary(a=>a.Id);
         private readonly Dictionary<int, Hero> heroes = Book.Heroes.ToDictionary(h=>h.Id);
         private readonly List<KeyValuePair<int, Rectangle>> zones = new List<KeyValuePair<int, Rectangle>>();
-        private readonly Hero[] popular;
+        private Hero[] popular;
         private Hero me;
         private Hero[] bench = Array.Empty<Hero>();
         private int[] held = Array.Empty<int>(), choices = Array.Empty<int>();
@@ -47,10 +47,16 @@ namespace HexDesk
             BackColor = Night;
             TabStop = true;
             AccessibleName = "本局";
-            popular = heroes.Values.Where(x=>x.Count>0).OrderByDescending(x=>x.Pick)
-                .ThenByDescending(x=>x.Count).ThenBy(x=>x.Id).Take(6).ToArray();
+            RefreshRank();
             Size = new Size(D(850), D(460));
             Present(null, false, "", 0, null, null, null, null, false);
+        }
+
+        internal void RefreshRank()
+        {
+            foreach(var hero in Book.Heroes) heroes[hero.Id]=hero;
+            popular = heroes.Values.Where(x=>x.Count>0).OrderByDescending(x=>x.Pick)
+                .ThenByDescending(x=>x.Count).ThenBy(x=>x.Id).Take(6).ToArray();
         }
 
         protected override void Dispose(bool disposing)
@@ -63,7 +69,7 @@ namespace HexDesk
         {
             if (triedIcons || icons != null || route.Length == 0) return;
             triedIcons = true;
-            string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "arsenal");
+            string root = RankData.Arsenal;
             if (!File.Exists(Path.Combine(root,"arsenal.dat"))) return;
             try { icons = new ArsenalData(root); ownIcons = true; }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
@@ -89,7 +95,7 @@ namespace HexDesk
             choices = (compared ?? Array.Empty<int>()).Where(cards.ContainsKey).Distinct().Take(4).ToArray();
             draft = bench.Length>0 && choices.Length==0 && (active==null || this.stage.Contains("选人") ||
                 this.stage.Contains("备战") || this.stage.Contains("英雄选择") || this.stage.Contains("选英雄"));
-            if ((me==null?0:me.Id)!=(active==null?0:active.Id) || this.round!=current)
+            if (!ReferenceEquals(me,active) || this.round!=current)
             {
                 rates.Clear();
                 pairs = Array.Empty<Combo>();
@@ -113,9 +119,84 @@ namespace HexDesk
                 hot=pressed=cursor=None;
                 Cursor=Cursors.Default;
             }
+            if(CanReview) AccessibleDescription+="  ·  按批补记，最近完整候选，点击确认或撤销。";
             Arrange();
         }
 
+        internal event Action<int,int,bool> MarkChoice;
+        private const int PrevBatch=40, NextBatch=41, BatchMode=42, PickBatch=50;
+        private int[][] batches=Array.Empty<int[]>();
+        private bool[] verified=Array.Empty<bool>();
+        private int[] marks=Array.Empty<int>();
+        private int batch;
+        private bool preferStats,manualBatch;
+        private bool CanReview => !draft && batches.Length>0;
+        private bool Reviewing => CanReview && !preferStats;
+        internal void Offers(int[][] groups,bool[] reliable,int[] saved)
+        {
+            bool newer=batches.Length!=groups.Length ||
+                groups.Length!=0 && !groups.Last().SequenceEqual(batches.Last());
+            bool changed=newer || !saved.SequenceEqual(marks) || !reliable.SequenceEqual(verified);
+            if(!changed)return;
+            pressed=hot=cursor=None;
+            batches=groups;verified=reliable;marks=saved;
+            if(newer)manualBatch=false;
+            if(newer || batch>=groups.Length || !manualBatch && batches[batch].Any(marks.Contains))
+            {
+                batch=Math.Max(0,groups.Length-1);
+                for(int i=groups.Length-1;i>=0;i--)
+                    if(!groups[i].Any(marks.Contains)){batch=i;break;}
+                preferStats=false;
+            }
+        }
+        private void OfferZones()
+        {
+            if(!CanReview)return;
+            int x=left.Right-12,y=left.Top+7;
+            AddZone(BatchMode,new Rectangle(x-76,y,76,30));
+            if(!Reviewing)return;
+            if(batches.Length>1)
+            {
+                AddZone(PrevBatch,new Rectangle(x-202,y,58,30));
+                AddZone(NextBatch,new Rectangle(x-140,y,58,30));
+            }
+            int top=y+39,dy=(left.Bottom-top-6)/batches[batch].Length;
+            for(int i=0;i<batches[batch].Length;i++)
+                AddZone(PickBatch+i,new Rectangle(left.X+12,top+i*dy,left.Width-24,dy-3));
+        }
+        private void DrawOffers(Graphics g)
+        {
+            if(!CanReview)return;
+            if(Reviewing)
+            {
+                Tile(g,left,Ink.Panel,12,Line);
+                string title=(verified[batch]?"补记":"核对")+"  ·  第 "+(batch+1)+" / "+batches.Length+" 批";
+                Label(g,title,left.X+pad,left.Top+7,left.Width-pad-217,30,verified[batch]?Mint:Gold,15,true);
+            }
+            foreach(var z in zones.Where(v=>v.Key>=PrevBatch))
+            {
+                int key=z.Key;
+                var r=z.Value;
+                if(key>=PickBatch)
+                {
+                    int id=batches[batch][key-PickBatch];
+                    bool saved=marks.Contains(id);
+                    var color=saved?Mint:Rarity(cards[id].Rarity);
+                    Tile(g,r,hot==key?Hot:saved?Selected:Chip,7);
+                    Icon(g,8,r.Left+10,r.Top+(r.Height-16)/2,color,16);
+                    Label(g,CardName(id),r.Left+34,r.Top,r.Width-154,r.Height,Ink.Text,14,true);
+                    int twins=batches[batch].Count(other=>CardFusion.IconFamily(other)==CardFusion.IconFamily(id));
+                    string action=saved?"已记  ·  撤销":twins==2?"同图 · 二选一":twins>2?"同图 · 手选":"＋  确认已选";
+                    Label(g,action,r.Right-120,r.Top,108,r.Height,saved?Soft:twins>1?Gold:Mint,13,true,true);
+                }
+                else
+                {
+                    Tile(g,r,hot==key?Hot:Chip,6);
+                    Label(g,key==PrevBatch?"‹ 上批":key==NextBatch?"下批 ›":Reviewing?"看对比 ›":"按批补记",
+                        r.X+9,r.Y,r.Width-10,r.Height,key==BatchMode?Mint:Soft,13,true);
+                }
+            }
+        }
         private bool Overview => me==null || draft;
         private bool UnknownCards => me==null && choices.Length>0;
         private string Scope => round==0 ? "全轮" : "第 "+round+" 轮";
@@ -141,7 +222,8 @@ namespace HexDesk
                 left = new Rectangle(0,bh+gap,w,h-bh-gap);
                 AddZone(Primary,primary);
                 if (!paused) AddZone(Pause,pauseButton);
-                AddZone(UnknownCards || NeedHero?0:2,left);
+                OfferZones();
+                if(!Reviewing) AddZone(UnknownCards || NeedHero?0:2,left);
             }
             else
             {
@@ -150,7 +232,8 @@ namespace HexDesk
                 int y = tray.Bottom+gap, split = (w-gap)*53/100;
                 left = new Rectangle(0,y,split,h-y);
                 right = new Rectangle(split+gap,y,w-gap-split,h-y);
-                AddZone(0,left);
+                OfferZones();
+                if(!Reviewing)AddZone(0,left);
                 AddZone(1,right);
                 AddZone(6,tray);
                 AddZone(Pause,pauseButton);
@@ -171,6 +254,20 @@ namespace HexDesk
         }
         private void Activate(int id)
         {
+            if(CanReview && id>=PrevBatch)
+            {
+                manualBatch=true;
+                if(id==BatchMode)preferStats=!preferStats;
+                else if(Reviewing && (id==PrevBatch || id==NextBatch))
+                    batch=(batch+batches.Length+(id==PrevBatch?-1:1))%batches.Length;
+                else if(Reviewing && id>=PickBatch && id-PickBatch<batches[batch].Length)
+                {
+                    int card=batches[batch][id-PickBatch];
+                    MarkChoice?.Invoke(batch,card,marks.Contains(card));
+                    return;
+                }
+                hot=pressed=None;Arrange();return;
+            }
             if(id==Primary) id=MainPage;
             if(id==Pause) TogglePause?.Invoke();
             else if(id>=0) Navigate?.Invoke(id);
@@ -415,10 +512,12 @@ namespace HexDesk
                 string title=paused?"自动识别已暂停":draft?"备战席已就绪":NeedHero?portraitHelp:UnknownCards?"等待确认英雄":"准备好，随时开局";
                 if(me!=null && !paused) title=me.Name;
                 if(draftHint.Length>0 && !paused) title=draftHint;
+                if(Reviewing && !paused && !NeedHero)title="核对本局已选";
                 string sub=paused?"继续识别后，将根据前台对局更新本页。":draft?"按画面顺序查看胜率，挑选适合这局的英雄。":
                     NeedHero?"切回游戏会继续识别，也可以现在手选，保留本局记录。":
                     UnknownCards?"确认本人英雄后，即可查看这组卡的胜率。":"回到游戏前台，识别到英雄后自动显示选卡与出装。";
                 if(draftHint.Length>0 && !paused) sub=draft?"进局后用头像和技能复核，换人会重新核对。":"正在复核头像与技能。英雄不对时，可手选纠正。";
+                if(Reviewing && !paused && !NeedHero)sub="按批查看最近完整候选，点击实际选择的卡名。";
                 Label(g,title,textX,top+32,width,54,Ink.Text,draftHint.Length>0?24:bh>=300?36:31,true);
                 Label(g,sub,textX,top+90,width+20,28,Soft,15);
                 string action=paused?"继续识别":draft?"对比英雄":NeedHero?"手选英雄":UnknownCards?"确认英雄":"查海克斯";
@@ -471,6 +570,7 @@ namespace HexDesk
             int x=panel.X+pad, y=panel.Y+(h>=580?19:13);
             Icon(g,type,x,y+1,type==1?Gold:Mint,22);
             Label(g,caption,x+31,y-2,panel.Width-2*pad-124,27,Ink.Text,17,true);
+            if(panel==left && CanReview)return;
             Label(g,link,panel.Right-pad-106,y,87,23,hot==id?Mint:Soft,13,false,true);
             Icon(g,6,panel.Right-pad-15,y+4,hot==id?Mint:Soft,15);
         }
@@ -724,8 +824,9 @@ namespace HexDesk
             var saved=g.Save();
             g.SmoothingMode=SmoothingMode.AntiAlias;
             Header(g);
-            if(Overview) IdleBody(g);
-            else { Owned(g); Comparison(g); Equipment(g); }
+            if(Overview) { if(!Reviewing)IdleBody(g); }
+            else { Owned(g); if(!Reviewing)Comparison(g); Equipment(g); }
+            DrawOffers(g);
             if(Focused && ShowFocusCues)
             {
                 foreach(var z in zones.Where(z=>z.Key==cursor))
