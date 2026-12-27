@@ -187,7 +187,10 @@ namespace HexDesk
                     var color=saved?Mint:Rarity(cards[id].Rarity);
                     Tile(g,r,hot==key?Hot:saved?Selected:Chip,7);
                     Icon(g,8,r.Left+10,r.Top+(r.Height-16)/2,color,16);
-                    Label(g,CardName(id),r.Left+34,r.Top,r.Width-154,r.Height,Ink.Text,14,true);
+                    string rank=RankOf(id);
+                    int reserve=rank==null?0:88;
+                    Label(g,CardName(id),r.Left+34,r.Top,r.Width-154-reserve,r.Height,Ink.Text,14,true);
+                    if(rank!=null)Label(g,"同色 "+rank,r.Right-208,r.Top,86,r.Height,color,13,true,true);
                     int twins=batches[batch].Count(other=>CardFusion.IconFamily(other)==CardFusion.IconFamily(id));
                     string action=saved?"已记  ·  撤销":twins==2?"同图 · 二选一":twins>2?"同图 · 手选":"＋  确认已选";
                     Label(g,action,r.Right-120,r.Top,108,r.Height,saved?Soft:twins>1?Gold:Mint,13,true,true);
@@ -670,6 +673,13 @@ namespace HexDesk
             return "与 "+CardName(p.First==id?p.Second:p.First)+"  ·  全轮双卡 "+Rate(p.Win)+"  /  "+Sample(p.Count);
         }
 
+        private string RankOf(int id)
+        {
+            if(me==null || draft)return null;
+            Stat stat;
+            return rates.TryGetValue(id,out stat) && stat.Count>0 ? stat.SameColorText : "—";
+        }
+
         private void Comparison(Graphics g)
         {
             bool comparing=choices.Length>0, showPairs=!comparing && held.Length>0;
@@ -678,7 +688,9 @@ namespace HexDesk
             int x=left.X+pad,end=left.Right-pad, y=left.Top+(h>=580?58:45);
             int countWidth=left.Width>=530?100:83, col=end-countWidth, diff=showPairs?0:68;
             int rate=col-diff-75;
-            Label(g,showPairs?"组合":"海克斯",x,y,rate-x,24,Dim,13);
+            int rankWidth=showPairs?0:60, nameWidth=rate-x-26-rankWidth;
+            Label(g,showPairs?"组合":"海克斯",x,y,rate-x-rankWidth,24,Dim,13);
+            if(!showPairs)Label(g,"同色排名",rate-rankWidth,y,rankWidth,24,Dim,13,false,true);
             Label(g,"胜率",rate,y,68,24,Dim,13,false,true);
             if(!showPairs) Label(g,"较英雄",col-diff,y,diff,24,Dim,13,false,true);
             Label(g,"样本",col,y,countWidth,24,Dim,13,false,true);
@@ -710,7 +722,9 @@ namespace HexDesk
                 Color tone=showPairs?Mint:Rarity(cards[id].Rarity);
                 Icon(g,showPairs?0:8,x,cy-9,tone,18);
                 Label(g,showPairs?CardName(id)+" + "+CardName(linked[i].Second):CardName(id),
-                    x+26,cy-13,rate-x-24,26,Ink.Text,left.Width<510?14:15,true);
+                    x+26,cy-13,nameWidth,26,Ink.Text,left.Width<510?14:15,true);
+                if(!showPairs)Label(g,RankOf(id),rate-rankWidth,cy-13,rankWidth,26,
+                    count>0?tone:Dim,13,true,true);
                 if(Valid(win,count))
                 {
                     Label(g,Rate(win),rate,cy-14,68,28,count<1000?Gold:Mint,16,true,true);

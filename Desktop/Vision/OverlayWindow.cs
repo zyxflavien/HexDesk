@@ -22,6 +22,8 @@ namespace HexDesk
         internal string Notice = "";
         internal Rectangle Corners, Badge;
         internal string Name, Source, Hint;
+        internal string RankText = "";
+        internal int RankRarity;
         internal Stat Row;
         internal HeroComparison Comparison;
         internal bool Docked, Approximate;
@@ -165,7 +167,8 @@ namespace HexDesk
                 bool approximate = (scene.Status ?? "").Contains("近似");
                 var notices = partial ? new Dictionary<int,string>() : References(cards, stats, approximate);
                 if (partial)
-                    foreach (var card in cards) notices[card.Id] = cards.Length==3 ? "仅识别三张" : "仅识别两张";
+                    foreach (var card in cards) notices[card.Id] =
+                        cards.Length==3 ? "仅识别三张" : cards.Length==2 ? "仅识别两张" : "仅识别一张";
                 bool showLink = regular && pitch >= 230 && cy-.625f*pitch >= 2;
                 var links = new Dictionary<int, string>();
                 if (showLink)
@@ -185,7 +188,13 @@ namespace HexDesk
                 {
                     Stat stat;
                     stats.TryGetValue(c.Id, out stat);
-                    string name = Book.Augments.First(a => a.Id == c.Id).Name;
+                    var aug = Book.Augments.First(a => a.Id == c.Id);
+                    string name = aug.Name;
+                    // This is the book's complete hero/round/rarity list. The
+                    // offer, its display order and the pair badge never rank it.
+                    string rank = !scene.DraftEstimate && stat!=null && stat.SameColorRank>0 &&
+                        stat.SameColorRank<=stat.SameColorTotal && aug.Rarity>=1 && aug.Rarity<=3
+                        ? stat.SameColorText : "";
                     var comparison=HeroComparison.For(hero,stat);
                     string first = stat == null || string.IsNullOrEmpty(stat.Tier) ? name : stat.Tier + "   " + name;
                     var content = new List<string> { first };
@@ -230,6 +239,7 @@ namespace HexDesk
                         if (badge.Bottom >= y-3 && !dock) badge = Rectangle.Empty;
                     }
                     result.Add(new Strip { Area = bounds, Scale = width/264f, Corners = frame, Badge = badge,
+                        RankText = rank, RankRarity = rank.Length==0 ? 0 : aug.Rarity,
                         Name = name, Source = source, Hint = hintText, Row = stat, Comparison = comparison, Docked = dock, Approximate = approximate,
                         Featured = notice == "本组高胜率", WarningLine = warning, LinkLine = link,
                         Lines = content.ToArray(), Notice = notice });
@@ -569,6 +579,39 @@ namespace HexDesk
             return p;
         }
 
+        // The rarity chip shares the tier column. It never uses the colour
+        // of a recommendation or covers the header, rates or sample warning.
+        private static void RankChip(Graphics g,Strip s)
+        {
+            Color start=s.RankRarity==1 ? Color.FromArgb(230,242,255) :
+                s.RankRarity==2 ? Color.FromArgb(255,235,154) : Color.FromArgb(135,242,255);
+            Color end=s.RankRarity==1 ? Color.FromArgb(151,187,224) :
+                s.RankRarity==2 ? Color.FromArgb(255,177,73) : Color.FromArgb(245,158,255);
+            using(var tint=new LinearGradientBrush(new Point(4,51),new Point(51,69),start,end))
+            using(var cut=Cut(48,21,3,4))
+            using(var ink=new SolidBrush(Color.FromArgb(8,21,37)))
+            using(var face=new Font("Arial",18,FontStyle.Bold,GraphicsUnit.Pixel))
+            using(var digits=new GraphicsPath())
+            {
+                var state=g.Save();
+                g.TranslateTransform(4,50);
+                g.FillPath(tint,cut);
+                // Fit the actual ink instead of trimming the denominator, even
+                // on low DPI displays and for three-digit population sizes.
+                digits.AddString(s.RankText,face.FontFamily,(int)face.Style,18,PointF.Empty,StringFormat.GenericTypographic);
+                var bounds=digits.GetBounds();
+                if(bounds.Width>0 && bounds.Height>0)
+                {
+                    float sy=13.8f/bounds.Height, sx=Math.Min(sy,42/bounds.Width);
+                    using(var fit=new Matrix(sx,0,0,sy,24-sx*(bounds.Left+bounds.Width/2),
+                        10.5f-sy*(bounds.Top+bounds.Height/2)))
+                        digits.Transform(fit);
+                    g.FillPath(ink,digits);
+                }
+                g.Restore(state);
+            }
+        }
+
         private static void Hud(Graphics g, Strip s)
         {
             var state = g.Save();
@@ -604,16 +647,23 @@ namespace HexDesk
                 notice ? Color.FromArgb(7,24,32) : Paper,true,notice ? StringAlignment.Center:StringAlignment.Near);
             Caption(g,s.Source,255-top[1],0,top[1],23,top[3],s.Approximate ? Amber : notice ? Paper:Silver,
                 false,StringAlignment.Far);
+            bool ranked=s.RankText.Length!=0;
+            float gemY=ranked?37:49, radius=ranked?12:21;
             using (var gem = new LinearGradientBrush(new Point(11,28),new Point(40,70),deep,Color.FromArgb(8,15,28)))
             using (var rim = new Pen(ink,1.65f))
             using (var inner = new Pen(Hue(ink,98),.85f))
             {
-                g.FillPolygon(gem,Hexagon(28,49,21));
-                g.DrawPolygon(rim,Hexagon(28,49,21));
-                g.DrawPolygon(inner,Hexagon(28,49,17));
+                g.FillPolygon(gem,Hexagon(28,gemY,radius));
+                g.DrawPolygon(rim,Hexagon(28,gemY,radius));
+                if(!ranked)g.DrawPolygon(inner,Hexagon(28,49,17));
             }
             var row = s.Row;
-            Caption(g,row==null ? "–" : row.Tier,8,28,40,41,21,ink,true,StringAlignment.Center);
+            if(ranked)
+            {
+                Caption(g,row.Tier,8,24,40,25,16,ink,true,StringAlignment.Center);
+                RankChip(g,s);
+            }
+            else Caption(g,row==null ? "–" : row.Tier,8,28,40,41,21,ink,true,StringAlignment.Center);
             if (row==null) Caption(g,"暂无样本",54,24,94,49,16,Silver,true);
             else
             {
@@ -637,15 +687,15 @@ namespace HexDesk
             g.Restore(state);
         }
 
-        internal static List<Strip> RefreshNotice(Size size,uint dpi)
+        internal static List<Strip> RefreshNotice(Size size,uint dpi,bool prolonged=false)
         {
             var result=new List<Strip>();
             if (size.Width<480 || size.Height<270 || dpi==0) return result;
             float scale=Math.Min(3,Math.Max(1,Math.Max(dpi/96f,size.Height/1200f)));
             scale=Math.Min(scale,size.Width/400f);
-            int width=(int)Math.Round(184*scale),height=(int)Math.Round(36*scale);
+            int width=(int)Math.Round((prolonged?236:184)*scale),height=(int)Math.Round(36*scale);
             result.Add(new Strip { Area=new Rectangle((size.Width-width)/2,Math.Max(4,size.Height/12),width,height),
-                Scale=scale, Lines=new[]{"正在复核卡面…"} });
+                Scale=scale, Lines=new[]{prolonged?"请移开遮挡 · 自动重试中":"正在复核卡面…"} });
             return result;
         }
 
@@ -754,6 +804,7 @@ namespace HexDesk
             if(a.Area!=b.Area || a.Scale!=b.Scale || a.Featured!=b.Featured || a.WarningLine!=b.WarningLine ||
                 a.LinkLine!=b.LinkLine || a.Notice!=b.Notice || a.Corners!=b.Corners || a.Badge!=b.Badge ||
                 a.Name!=b.Name || a.Source!=b.Source || a.Hint!=b.Hint || a.Approximate!=b.Approximate ||
+                a.RankText!=b.RankText || a.RankRarity!=b.RankRarity ||
                 a.Docked!=b.Docked || a.DraftHero!=b.DraftHero || a.BenchSlot!=b.BenchSlot || a.SidebarSlot!=b.SidebarSlot ||
                 a.Comparison?.Short!=b.Comparison?.Short || a.Comparison?.Points!=b.Comparison?.Points ||
                 a.Row?.Id!=b.Row?.Id || a.Row?.Tier!=b.Row?.Tier || !a.Lines.SequenceEqual(b.Lines)) return false;
@@ -816,7 +867,12 @@ namespace HexDesk
         // when changing hero, selected cards, purchased items or focus.
         internal void SetPlan(ArsenalData data,GearPlan plan,ComboRow[] combos)
         {
-            feed=plan==null && (combos==null || combos.Length==0) ? null : new ShopFeed(data,plan,combos);
+            SetPlan(data,plan,combos,false);
+        }
+        internal void SetPlan(ArsenalData data,GearPlan plan,ComboRow[] combos,bool checkBought)
+        {
+            feed=plan==null && (combos==null || combos.Length==0) ? null :
+                new ShopFeed(data,plan,combos){CheckBought=checkBought};
         }
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -869,10 +925,10 @@ namespace HexDesk
             PresentCore(screenBounds,scene,heroId,round,owned);
         }
 
-        internal void Recheck(Rectangle bounds)
+        internal void Recheck(Rectangle bounds,bool prolonged=false)
         {
             feed=null;
-            PresentCore(bounds,null,0,0,null);
+            PresentCore(bounds,null,0,0,null,null,prolonged);
         }
 
         internal void AwaitHero(Rectangle bounds,Scene scene,int hits)
@@ -882,7 +938,7 @@ namespace HexDesk
             PresentCore(bounds,scene,0,0,null,hits);
         }
 
-        private void PresentCore(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned,int? hits=null)
+        private void PresentCore(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned,int? hits=null,bool prolonged=false)
         {
             if (IsDisposed || Disposing) return;
             if (screenBounds.Width < 480 || screenBounds.Height < 270 ||
@@ -907,7 +963,7 @@ namespace HexDesk
                 }
                 uint dpi = GetDpiForWindow(Handle);
                 var next = hits.HasValue ? OverlayLayout.PendingIdentity(screenBounds.Size,scene,hits.Value) :
-                    scene==null ? OverlayLayout.RefreshNotice(screenBounds.Size,dpi) :
+                    scene==null ? OverlayLayout.RefreshNotice(screenBounds.Size,dpi,prolonged) :
                     OverlayLayout.Plan(screenBounds.Size, dpi, scene, heroId, round, owned,feed);
                 if (dpi == 0 || next.Count == 0 || Bounds != screenBounds) { Clear(); return; }
                 var previous=strips;

@@ -24,6 +24,8 @@ namespace HexDesk
         Confirming, Confirmed, AlreadyHeld, Ignored, Limit
     }
 
+    internal enum ItemCheck { Confirming, Added, AlreadyHeld, Undone, FirstUnknown, Conflict, Limit, Unsupported }
+
     internal enum HudFilter
     {
         Vote, Held, Undone, NoHistory, Unverified, Repeated, Outside,
@@ -39,10 +41,20 @@ namespace HexDesk
         public List<int> Bench = new List<int>();
         // Fixed left-to-right slots. Zero means no reliable portrait at this location.
         public readonly int[] BenchSlots = new int[10];
+        // Supplemental, display-only evidence. Never used for draft identity or match history.
+        internal readonly int[] BenchDirect = new int[10], BenchSupport = new int[10];
         public Dictionary<int, Dictionary<int, float>> IconScores = new Dictionary<int, Dictionary<int, float>>();
         internal readonly List<OcrLine> SkinText = new List<OcrLine>();
         public List<OcrLine> CardText = new List<OcrLine>();
         public int CardLayout;
+        // Final consumption occurs once per frame on the UI thread, not in
+        // the repeated foreground authorization callbacks.
+        internal bool InventoryObserved,DealObserved;
+        internal long FirstOfferUntil;
+        internal int HudFirstProof;
+        // Level is local to this frame. Zero means no permitted, reliable reading.
+        public int Level;
+        internal bool LevelAssisted;
         public int SelfHero;
         // SelfRead, SelfScore and SelfMargin describe the portrait only.
         // SelfHero is the combined decision, never the ID of either conflicting candidate.
@@ -58,6 +70,8 @@ namespace HexDesk
         internal int[] HudDiagnostics=Array.Empty<int>();
         internal int[] HudKnown=Array.Empty<int>();
         internal int[] HudOffered=Array.Empty<int>(),HudIds=Array.Empty<int>(),HudCounts=Array.Empty<int>();
+        internal int[] ItemVotes=Array.Empty<int>();
+        internal ItemCheck[] ItemReasons=Array.Empty<ItemCheck>();
         internal int[] HeldItems=Array.Empty<int>(),HeldAugments=Array.Empty<int>();
         public float SelfScore, SelfMargin;
         public string Error = "";
@@ -108,13 +122,13 @@ namespace HexDesk
             return ReadWindow(hwnd,null);
         }
 
-        internal static ScanFrame ReadWindow(IntPtr hwnd,Func<ScanFrame,bool> allowSelf,Func<ScanFrame,bool> allowInventory=null)
+        internal static ScanFrame ReadWindow(IntPtr hwnd,Func<ScanFrame,bool> allowSelf,Func<ScanFrame,bool> allowInventory=null,Func<ScanFrame,bool> allowLevel=null)
         {
             uint pid;
             if (hwnd == IntPtr.Zero) return Failure("请先选择目标窗口。");
             uint tid = GetWindowThreadProcessId(hwnd, out pid);
             if (tid == 0 || pid == 0) return Failure("窗口已失效，请重新选择。");
-            return Run(Window, hwnd, pid, tid, null, allowSelf,allowInventory).Frame;
+            return Run(Window, hwnd, pid, tid, null, allowSelf,allowInventory,allowLevel).Frame;
         }
 
         public static ScanFrame ReadImage(string path)
@@ -163,7 +177,7 @@ namespace HexDesk
 
         // WinRT runs on a separate MTA thread. If a driver stalls inside an OS call,
         // never queue further captures. The worker keeps all of its own buffers alive.
-        private static Result Run(int mode, IntPtr hwnd, uint pid, uint tid, string path, Func<ScanFrame,bool> allowSelf=null,Func<ScanFrame,bool> allowInventory=null)
+        private static Result Run(int mode, IntPtr hwnd, uint pid, uint tid, string path, Func<ScanFrame,bool> allowSelf=null,Func<ScanFrame,bool> allowInventory=null,Func<ScanFrame,bool> allowLevel=null)
         {
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
                 return Error("上次识别尚未结束，请稍后重试。");
@@ -173,7 +187,7 @@ namespace HexDesk
             {
                 task = Task.Factory.StartNew(() =>
                 {
-                    try { return Execute(mode, hwnd, pid, tid, path, deadline, allowSelf,allowInventory); }
+                    try { return Execute(mode, hwnd, pid, tid, path, deadline, allowSelf,allowInventory,allowLevel); }
                     catch (DllNotFoundException) { return Error("无法加载 HexCapture.dll，请检查程序目录。"); }
                     catch (BadImageFormatException) { return Error("请使用配套的 x64 版 HexCapture.dll。"); }
                     catch (EntryPointNotFoundException) { return Error("捕获组件版本不匹配。"); }
@@ -191,7 +205,7 @@ namespace HexDesk
             return task.Wait(TimeoutMs + 250) ? task.Result : Error("系统捕获或识别超时，请稍后重试。");
         }
 
-        private static Result Execute(int mode, IntPtr hwnd, uint pid, uint tid, string path, ulong deadline, Func<ScanFrame,bool> allowSelf,Func<ScanFrame,bool> allowInventory=null)
+        private static Result Execute(int mode, IntPtr hwnd, uint pid, uint tid, string path, ulong deadline, Func<ScanFrame,bool> allowSelf,Func<ScanFrame,bool> allowInventory=null,Func<ScanFrame,bool> allowLevel=null)
         {
             byte[] data = null;
             if (mode == ImageFile)
@@ -225,10 +239,10 @@ namespace HexDesk
                 }
             }
 
-            return Decode(mode, hwnd, pid, tid, data, deadline, allowSelf,allowInventory);
+            return Decode(mode, hwnd, pid, tid, data, deadline, allowSelf,allowInventory,allowLevel);
         }
 
-        private static Result Decode(int mode, IntPtr hwnd, uint pid, uint tid, byte[] data, ulong deadline, Func<ScanFrame,bool> allowSelf,Func<ScanFrame,bool> allowInventory=null)
+        private static Result Decode(int mode, IntPtr hwnd, uint pid, uint tid, byte[] data, ulong deadline, Func<ScanFrame,bool> allowSelf,Func<ScanFrame,bool> allowInventory=null,Func<ScanFrame,bool> allowLevel=null)
         {
             var result = new Result();
             var frame = result.Frame;
@@ -252,7 +266,13 @@ namespace HexDesk
                 frame.Width = width;
                 frame.Height = height;
                 try { DetectBench(frame, pixels, width, height, stride); }
-                catch (Exception) { frame.Bench.Clear();Array.Clear(frame.BenchSlots,0,10); } // Optional detector fails closed.
+                catch (Exception)
+                {
+                    frame.Bench.Clear();
+                    Array.Clear(frame.BenchSlots,0,10);
+                    Array.Clear(frame.BenchDirect,0,10);
+                    Array.Clear(frame.BenchSupport,0,10);
+                }
                 try
                 {
                     DetectCardIcons(frame, pixels, width, height, stride);
@@ -263,12 +283,30 @@ namespace HexDesk
                     MatchSelf(frame,pixels,width,height,stride,input=>GetTickCount64()<deadline && allowSelf(input));
                 if (mode==Window && hwnd!=IntPtr.Zero && allowInventory!=null && GetTickCount64()<deadline)
                     MatchInventory(frame,pixels,width,height,stride,input=>GetTickCount64()<deadline && allowInventory(input));
+                if (mode==Window && hwnd!=IntPtr.Zero && allowLevel!=null && GetTickCount64()<deadline)
+                    MatchLevel(frame,pixels,width,height,stride,input=>GetTickCount64()<deadline &&
+                        allowLevel(input) && GetTickCount64()<deadline);
             };
             int ok = HexReadV2(mode, hwnd, pid, tid, data, data == null ? 0u : (uint)data.Length,
                 deadline, line, bench, out frame.Width, out frame.Height, message, message.Capacity);
             if (ok == 0) return Error(message.Length == 0 ? "识别失败。" : message.ToString());
             result.Info = message.ToString();
             return result;
+        }
+
+        internal static void MatchLevel(ScanFrame f,IntPtr pixels,int width,int height,int stride,Func<ScanFrame,bool> allowed)
+        {
+            f.Level=0;
+            if (allowed==null || pixels==IntPtr.Zero || width<1 || height<1 || width>16384 || height>16384 ||
+                f.Width!=width || f.Height!=height || stride<width*4 || (long)height*stride>int.MaxValue ||
+                f.Bench.Count!=0 || !string.IsNullOrEmpty(f.Error)) return;
+            try
+            {
+                if (!allowed(f)) return;
+                int value=LevelBadge.Match(pixels,width,height,stride);
+                if (value>=1 && value<=18 && allowed(f)) f.Level=value;
+            }
+            catch (Exception) { f.Level=0; }
         }
 
         // Per-read permission only. The BGRA pointer never escapes this synchronous call.
@@ -328,11 +366,13 @@ namespace HexDesk
         // Recheck the target before each detector and discard interrupted reads.
         internal static void MatchInventory(ScanFrame f,IntPtr pixels,int w,int h,int stride,Func<ScanFrame,bool> allowed)
         {
+            f.FirstOfferUntil=0;f.HudFirstProof=0;
             f.HudChecked=f.HudScanned=false;
             f.HudState=InventoryState.MissingPixels;
             f.HudRaw=f.HudAmbiguous=f.HudEvidence=f.HudAdded=f.HudText=0;
             f.HudFilters=Array.Empty<HudFilter>();f.HudBeforeFilter=Array.Empty<int>();
             f.HudKnown=f.HudDiagnostics=f.HudOffered=f.HudIds=f.HudCounts=Array.Empty<int>();
+            f.ItemVotes=Array.Empty<int>(); f.ItemReasons=Array.Empty<ItemCheck>();
             f.HeldItems=f.HeldAugments=Array.Empty<int>();
             if (allowed==null || pixels==IntPtr.Zero || w<800 || h<480 || w>10000 || h>10000 ||
                 stride<4*w || (long)h*stride>int.MaxValue || f.Width!=w || f.Height!=h ||
@@ -347,7 +387,8 @@ namespace HexDesk
                 int[] diagnostics;
                 // Known IDs help read old slots but cannot create new grants.
                 var keys=f.HudKnown.Length==0?f.HudOffered:f.HudOffered.Union(f.HudKnown).ToArray();
-                var cards=HudAugments.Detect(pixels,w,h,stride,keys,out raw,out ambiguous,out diagnostics);
+                var cards=HudAugments.Detect(pixels,w,h,stride,keys,out raw,out ambiguous,out diagnostics,
+                    f.FirstOfferUntil>0 && f.HudKnown.Length==0?f.HudFirstProof:0);
                 if (!allowed(f)) return;
                 f.HeldItems=CheckIds(gear,6);
                 if(diagnostics!=null && diagnostics.Length==8 && diagnostics.All(n=>n>=0 && n<=64) &&

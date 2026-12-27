@@ -8,6 +8,13 @@ using Gear = HexDesk.GearCatalog;
 
 namespace HexDesk
 {
+    internal sealed class ShopCandidate
+    {
+        internal int Id, Count;
+        internal double Win, Pick;
+        internal string Name = "", Reason = "";
+    }
+
     internal sealed class GearStep
     {
         internal int Id;
@@ -20,6 +27,7 @@ namespace HexDesk
         internal string Summary = "", Evidence = "", Warning = "", Start = "", Boots = "",
             Next = "", Reason = "", Alternative = "", Cards = "";
         internal GearStep[] Steps = new GearStep[0], Options = new GearStep[0];
+        internal ShopCandidate[] NextChoices = new ShopCandidate[0];
     }
 
     internal static class GearPlanner
@@ -164,6 +172,7 @@ namespace HexDesk
             private readonly Dictionary<int,Row> popular;
             private readonly int locked;
             private readonly bool fate;
+            private readonly bool invalidPurchases;
             private RouteChoice chosen;
             private int situational, boot;
             private bool Open { get { return fate && locked == 0; } }
@@ -212,6 +221,7 @@ namespace HexDesk
                     }
                     bought.Add(i);
                 }
+                invalidPurchases = bought.Count != prior.Length;
                 order.AddRange(bought);
                 locked = fate ? bought.FirstOrDefault(Big) : 0;
                 if (fate)
@@ -221,8 +231,11 @@ namespace HexDesk
                     usedCards.Add(Fate);
                 }
                 if (selected.Length != cards.Count) Warn("已忽略未知卡号。");
-                popular = page.Popular.GroupBy(r=>r.Items[0]).ToDictionary(g=>g.Key,g=>g.First());
-                routes = page.Groups.SelectMany(g=>g.Routes.Select(c=>new RouteChoice {Group=g.Name,Row=c}))
+                popular = (page.Popular ?? Array.Empty<Row>()).Where(r=>r!=null && r.Items!=null &&
+                    r.Items.Length==1 && r.Count>0 && r.Win>=0 && r.Win<=1 && r.Pick>=0 && r.Pick<=1)
+                    .GroupBy(r=>r.Items[0]).ToDictionary(g=>g.Key,g=>g.First());
+                routes = (page.Groups ?? Array.Empty<ArsenalData.Group>())
+                    .SelectMany(g=>g.Routes.Select(c=>new RouteChoice {Group=g.Name,Row=c}))
                     .Where(x=>x.Row.Count>0 && x.Row.Items.Length>0).ToList();
             }
 
@@ -251,7 +264,7 @@ namespace HexDesk
 
             private void Collect()
             {
-                foreach (var row in page.Popular) Add(row.Items[0]);
+                foreach (int id in popular.Keys) Add(id);
                 foreach (var route in routes)
                 {
                     foreach (int id in route.Row.Items) Add(id);
@@ -538,12 +551,138 @@ namespace HexDesk
                     .Select(c=>c.Id).FirstOrDefault();
             }
 
+            // Popular is the only source of displayed metrics. Route order, links and
+            // card rules affect the decision, never the population of the observation.
+            private static double ItemSupport(Row row)
+            {
+                if (row==null) return -12;
+                double confidence=row.Count/(row.Count+(double)Reliable);
+                double rate=Math.Max(-.10,Math.Min(.10,row.Win-.50));
+                return 1.6*Math.Log(1+row.Count) + 100*rate*confidence -
+                    (row.Count<Reliable ? 10 : 0);
+            }
+
+            private Dictionary<int,RouteChoice> NextRoutes()
+            {
+                // First not-yet-owned core on an observed order. Do not compare
+                // against any projected purchases, even those on the chosen route.
+                var next=new Dictionary<int,RouteChoice>();
+                foreach (var r in Open ? firsts : routes)
+                {
+                    if (!r.Row.Ordered) continue;
+                    int id=r.Row.Items.FirstOrDefault(i=>!bought.Contains(i));
+                    if (id==0 || next.ContainsKey(id)) continue;
+                    if (!Open && r.Row.Items.Any(i=>!bought.Contains(i) && !Free(i))) continue;
+                    next.Add(id,r);
+                }
+                return next;
+            }
+
+            private double ShopScore(Candidate c,int position,RouteChoice route)
+            {
+                int id=c.Id;
+                double support=ItemSupport(c.Popular);
+                if (Gear.Boots(id))
+                {
+                    var shoes=chosen.Row.Boots;
+                    int rank=Array.FindIndex(shoes,r=>r.Items[0]==id);
+                    double fit=rank<0?0:14-3*rank+12*Math.Sqrt(shoes[rank].Pick);
+                    return support+c.Weight+(Fits(id,focus)?45:0)+fit;
+                }
+                if (Open)
+                {
+                    // Fate allows only observed first legendary items.
+                    return support+route.Score+(route.Row.Count>=Reliable?20:0);
+                }
+                double score=Score(id,position)+support;
+                bool magic=chosen.Group=="AP" || chosen.Group=="功能";
+                if (route==null && !c.Target && magic && OneOf(id,3153,3091,6672,3748,3302,3124))
+                    score-=32;
+                if (magic && c.Related.Contains(1029) && OneOf(id,3115,2510))
+                    score+=18;
+                if (route!=null)
+                {
+                    score+=position==0?62:28;
+                    if (route.Group==chosen.Group) score+=8;
+                    if (route.Row.Count<Reliable) score-=18;
+                    score+=Math.Min(12,Math.Log(1+route.Row.Count));
+                }
+                // A late purchase from the leading build is weaker evidence for
+                // this slot than an unused card effect or explicit situational need.
+                else if (position==0 && Array.IndexOf(chosen.Row.Items,id)>0) score-=24;
+                if (c.Related.Any(i=>!usedCards.Contains(i))) score+=14;
+                if (focus!=0 && !bought.Any(i=>Fits(i,focus)) && Fits(id,focus))
+                    score+=id==situational?65:18;
+                return score;
+            }
+
+            private string ShopReason(Candidate c,RouteChoice route)
+            {
+                int id=c.Id;
+                string trait=Trait(id).Split('·').Last();
+                if (id==3085) trait="分裂箭";
+                if (id==4646) trait="风啸爆发";
+                if (id==3089) trait="放大法强";
+                if (Open) return cards[Fate]+"首件·"+trait;
+                if (focus==3 && Fits(id,focus)) return Purpose(id);
+                if (focus!=0 && Fits(id,focus)) return FocusNames[focus]+"·"+trait;
+                int card=c.Related.OrderByDescending(i=>!usedCards.Contains(i)).ThenBy(i=>i).FirstOrDefault();
+                if (card!=0)
+                {
+                    if (card==1029 && OnHit(id)) return cards[card]+"·"+(trait=="攻击特效"?"技能附特效":trait);
+                    if (card==Fate && Burn(id)) return cards[card]+"·持续伤害";
+                    if (card==1092 && Burn(id)) return cards[card]+"·灼烧暴击";
+                    return cards[card]+"·"+trait;
+                }
+                if (Gear.Boots(id)) return chosen.Group+"配鞋·"+(Gear.Tags(id).Split('·')
+                    .Skip(1).FirstOrDefault(t=>t!="移动速度") ?? "移速");
+                if (route!=null)
+                {
+                    int prior=route.Row.Items.TakeWhile(i=>i!=id).LastOrDefault();
+                    if (prior!=0) return "接"+Gear.Name(prior)+"·"+trait;
+                    if (!bought.Any(Big)) return route.Group+"首件·"+trait;
+                }
+                if (chosen.Row.Items.Contains(id)) return chosen.Group+"核心·"+trait;
+                if (chosen.Row.Later.Any(r=>r.Items[0]==id)) return chosen.Group+"补强·"+trait;
+                return "单件备选·"+trait;
+            }
+
+            private ShopCandidate ShopItem(Candidate c,RouteChoice route)
+            {
+                Row item=c.Popular;
+                return new ShopCandidate { Id=c.Id, Name=Gear.Name(c.Id), Reason=ShopReason(c,route),
+                    Count=item==null?0:item.Count, Win=item==null?0:item.Win, Pick=item==null?0:item.Pick };
+            }
+
+            private void Append(int id)
+            {
+                if (order.Count==bought.Count)
+                {
+                    int n=bought.Count(Big);
+                    bool shoes=Gear.Boots(id);
+                    var next=NextRoutes();
+                    RouteChoice primary;
+                    next.TryGetValue(id,out primary);
+                    var choices=new List<ShopCandidate> { ShopItem(pool[id],primary) };
+                    // Siblings are mutually exclusive decisions. Check each against
+                    // the purchased prefix only, never against the other suggestions.
+                    var options=pool.Values.Where(c=>c.Id!=id && Gear.Boots(c.Id)==shoes && Free(c.Id))
+                        .Select(c=>new { Item=c, Route=next.ContainsKey(c.Id)?next[c.Id]:null })
+                        .Where(x=>!Open || x.Route!=null)
+                        .OrderByDescending(x=>!Open && n>0 && !Fits(id,focus) && x.Item.Id==situational)
+                        .ThenByDescending(x=>ShopScore(x.Item,n,x.Route)).ThenBy(x=>x.Item.Id).Take(2);
+                    foreach (var alt in options) choices.Add(ShopItem(alt.Item,alt.Route));
+                    result.NextChoices=choices.ToArray();
+                }
+                order.Add(id);
+            }
+
             private void Assemble()
             {
                 Context();
                 boot = order.FirstOrDefault(Gear.Boots);
                 if (boot==0) boot = ChooseBoot();
-                if (Open && order.Count<6) order.Add(chosen.First);
+                if (Open && order.Count<6) Append(chosen.First);
                 foreach (int id in order)
                     if (Get(id)!=null) usedCards.UnionWith(pool[id].Related);
                 while (order.Count<6)
@@ -554,13 +693,13 @@ namespace HexDesk
                     bool bootsDue = n >= (second && focus==0 ? 2 : 1) || order.Count==5;
                     if (boot!=0 && Free(boot) && bootsDue)
                     {
-                        order.Add(boot);
+                        Append(boot);
                         continue;
                     }
                     var best = pool.Values.Where(c=>Big(c.Id) && Free(c.Id))
                         .OrderByDescending(c=>Score(c.Id,n)).ThenBy(c=>c.Id).FirstOrDefault();
                     if (best==null) break;
-                    order.Add(best.Id);
+                    Append(best.Id);
                     usedCards.UnionWith(best.Related);
                 }
                 boot=order.FirstOrDefault(Gear.Boots);
@@ -677,12 +816,15 @@ namespace HexDesk
 
             internal GearPlan Run()
             {
-                Collect();
-                if (routes.Count!=0) RankRoutes();
+                if (!invalidPurchases && routes.Count!=0)
+                {
+                    Collect();
+                    RankRoutes();
+                }
                 if (chosen==null)
                 {
-                    Warn(Open?"缺少可用有序首件，暂不推荐任意传说装备。":"缺少英雄核心路线。");
-                    result.Summary="暂无兼容路线";
+                    if (!invalidPurchases) Warn(Open?"缺少可用有序首件，暂不推荐任意传说装备。":"缺少英雄核心路线。");
+                    result.Summary=invalidPurchases?"已购记录待核对":"暂无兼容路线";
                     result.Warning=string.Join(" ",warnings);
                     result.Steps=bought.Select(i=>new GearStep { Id=i, Name=Gear.Name(i), Bought=true,
                         Locked=i==locked, Stage="已购", Parts=Parts(i) }).ToArray();

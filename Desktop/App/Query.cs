@@ -263,6 +263,7 @@ namespace HexDesk
         {
             if (!Confirmed) return;
             Origin=HeroOrigin.Browse;
+            FilterRows();
             Redraw(true);
         }
         private void SetHero(int id,HeroOrigin source,bool reset=false)
@@ -405,6 +406,7 @@ namespace HexDesk
             for(int i=0;i<4;i++) Mark(grades[i],rarity==i);
             order.Text=new[]{"默认顺序","胜率 ↓","选取率 ↓","样本数 ↓"}[sort];
             rows.EmptyText="暂无统计，试试清空搜索或切换筛选。";
+            help.SetToolTip(caption,category==0 && (preview || Confirmed)?RankHint:"");
             if (category==0)
             {
                 var source=stats.Where(a=>names.ContainsKey(a.Id) && (rarity==0 || names[a.Id].Rarity==rarity) && Has(NameOf(a.Id),key));
@@ -414,8 +416,9 @@ namespace HexDesk
                         !filtered.Any(t=>t.Id==a.Id)).Select(a=>new Stat{Id=a.Id,Hint="本轮无统计，可手动确认"}).ToList());
                 caption.Text=key=="罪恶快感"?"两张不同的卡    ·    参与击杀 / 飞弹，请核对后点右侧确认":
                     alias?"别名匹配「命运之武器」    ·    回车切换对比，点右侧确认已选":
-                    filtered.Count+" 张   ·   点行对比，右侧确认已选    |    胜率 / 选取率 / 样本    ·    少于 1,000 场请谨慎";
+                    filtered.Count+" 张  ·  点行对比，右侧确认已选   |   同色排名  /  胜率  /  选取率  /  样本    ·    不足千场慎读";
                 if(preview)caption.Text=caption.Text.Replace("确认已选","加入试配");
+                else if(!Confirmed)caption.Text=caption.Text.Replace("同色排名  /  ","");
                 rows.RefreshRows(filtered.Count);
             }
             else if(category==1)
@@ -438,13 +441,17 @@ namespace HexDesk
         {
             return sort==0 ? src.ToList() : src.OrderByDescending(sort==1?win:sort==2?pick:count).ToList();
         }
+        internal const string RankHint="按 ARAMKit 原榜顺序，只比较当前英雄、分段和轮次的同色海克斯。";
+        private string RankOf(Stat t) => !preview && !Confirmed ? null : t!=null && t.Count>0 ? t.SameColorText : "—";
         private string Info(Stat t)
         {
             if(t==null || t.Count<=0) return "本轮无统计";
             var comparison=HeroComparison.For(Hero,t);
             string rate=comparison==null?Rate(t.Win):comparison.CardRate.ToString("0.00")+"%";
+            string rank=RankOf(t);
             return t.Tier+"  胜率 "+rate+"  选取 "+Rate(t.Pick)+"  "+Sample(t.Count)+
-                (comparison==null?"":"\n"+comparison.Detail+"（"+Sample(Hero.Count)+"）")+"\n"+t.Hint;
+                (comparison==null?"":"\n"+comparison.Detail+"（"+Sample(Hero.Count)+"）")+
+                (rank==null?"":"\n同色排名 "+rank+"  ·  "+RankHint)+"\n"+t.Hint;
         }
         private string Detail(int i)
         {
@@ -524,7 +531,16 @@ namespace HexDesk
                 }
                 else Write(g,"本轮暂无记录",new Rectangle(x+D(10),D(31),width-D(12),D(39)),Soft,13);
                 Fill(g,Selected,new Rectangle(x,D(75),width,D(31)));
-                TextRenderer.DrawText(g,preview?"加入试配  ＋":"确认已选  ＋",Face(13,true),new Rectangle(x,D(75),width,D(31)),Mint,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+                string rank=RankOf(stat);
+                int start=rank==null?0:Math.Min(D(92),width-D(75));
+                if(rank!=null)
+                {
+                    Write(g,"同色 "+rank,new Rectangle(x+D(7),D(75),start-D(9),D(31)),tone,start<D(82)?12:13,true);
+                    Fill(g,Stroke,new Rectangle(x+start,D(82),D(1),D(17)));
+                }
+                TextRenderer.DrawText(g,preview?"加入试配 ＋":"确认已选 ＋",Face(13,true),
+                    new Rectangle(x+start,D(75),width-start,D(31)),Mint,
+                    TextFormatFlags.NoPadding|TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
             }
         }
         private int ChipWidth()=>Math.Max(1,(history.Width-D(170))/Math.Max(4,owned.Count));
@@ -571,7 +587,11 @@ namespace HexDesk
             }
             Gem(g,new Rectangle(D(16),r.Y+D(20),D(15),D(19)),tone);
             int end=r.Width-D(345);
-            Write(g,title,new Rectangle(D(44),r.Y+D(5),end-D(53),D(25)),tone,15,true);
+            string rank=category==0?RankOf(filtered[i]):null;
+            int titleWidth=end-D(53)-(rank==null?0:D(70));
+            int font=rank!=null && TextRenderer.MeasureText(g,title,Face(15,true),Size.Empty,TextFormatFlags.NoPadding).Width>titleWidth?13:15;
+            Write(g,title,new Rectangle(D(44),r.Y+D(5),titleWidth,D(25)),tone,font,true);
+            if(rank!=null)Write(g,rank,new Rectangle(end-D(82),r.Y+D(5),D(64),D(25)),tone,14,true,true);
             Write(g,desc,new Rectangle(D(44),r.Y+D(30),end-D(53),D(23)),Soft,13);
             if (count>0)
             {

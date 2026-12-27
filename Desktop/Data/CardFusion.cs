@@ -178,7 +178,8 @@ namespace HexDesk
             internal Entry Card;
             internal double Title, Body, Icon, Match, Margin, Hit;
             internal int Count;
-            internal bool Exact, Supported, Accept, Strong;
+            internal bool Exact, Supported, Accept, Strong, BodyLead, UniqueIcon, IconConflict;
+            internal bool ConflictingBody, ConfirmedPlain, Opposed;
         }
 
         private static double CenterX(OcrLine l) { return l.X + l.Width * .5; }
@@ -349,9 +350,89 @@ namespace HexDesk
             best.Accept = best.Exact ? best.Margin >= .07 :
                 best.Supported && best.Margin >= .10;
             double runnerBody = scores.Values.Where(s => s != best).Max(s => s.Body);
-            best.Strong = distinctive && best.Body - runnerBody >= .25 &&
+            best.BodyLead = distinctive && best.Body - runnerBody >= .25;
+            best.UniqueIcon = best.Card.Size == 1 && best.Icon >= .90 && best.Icon - other >= .08;
+            best.IconConflict = other >= .70 && other > best.Icon + .10;
+            best.Strong = best.BodyLead &&
                 best.Icon >= .78 && best.Icon - other >= .05 && best.Margin >= .14;
+            best.ConflictingBody = scores.Values.Any(s => s != best && s.Count >= 5 &&
+                s.Body >= .72 && s.Body >= best.Body + .25);
+            if(db.Titles.Contains(slot.Key))
+            {
+                var literal=scores.Values.First(s=>s.Card.Key==slot.Key);
+                best.Opposed=scores.Values.Any(s=>s.Card.Family!=literal.Card.Family &&
+                    s.Icon>=.82 && s.Icon>=literal.Icon+.08 &&
+                    ((s.Count>=5 && s.Body>=.72 && s.Body>=literal.Body+.25) ||
+                     (literal.Card.Ambiguous && literal.Card.Stem==s.Card.Stem)));
+            }
+            // A plain title is not proof of missing punctuation. It can only
+            // disambiguate a *different* image family with same-frame text.
+            best.ConfirmedPlain = plainTwin && best.Exact && best.Count > 0 &&
+                best.Icon >= .82 && best.Icon - other >= .08 && best.Margin >= .18 &&
+                scores.Values.Where(s => s != best && s.Card.Stem == best.Card.Stem)
+                    .All(t => t.Card.Family != best.Card.Family && t.Count == 0);
             return best;
+        }
+
+        internal sealed class Column
+        {
+            internal int Exact, Extra, HudAnchor, HudProof;
+            internal bool Conflict, Alone, WeakTitle;
+            internal float X,Y,Center;
+        }
+
+        // Only for the current partial overlay. Never reuse the diagnostics
+        // cache as evidence: ScanFrame and its collections are mutable.
+        internal static Column[] Columns(ScanFrame f)
+        {
+            int n=f.CardLayout;
+            if ((n!=3 && n!=4) || f.CardText.Count==0 || f.IconScores==null ||
+                f.IconScores.Any(p=>p.Key<10*n || p.Key>=11*n || p.Value==null || p.Value.Count>512 ||
+                    p.Value.Any(v=>v.Key<=0 || !(v.Value>=0 && v.Value<=1)))) return null;
+            var db=Dictionary();
+            if(db.Cards.Count<2)return null;
+            var slots=Locate(f,db,n);
+            if(slots==null)return null;
+            var columns=new Column[n];
+            for(int i=0;i<n;i++)
+            {
+                var s=slots[i];
+                Dictionary<int,float> icons;
+                f.IconScores.TryGetValue(n*10+i,out icons);
+                var r=Evaluate(s,db,icons);
+                var c=columns[i]=new Column();
+                c.Conflict=r.ConflictingBody || r.Opposed || (db.Titles.Contains(s.Key) && r.Card.Key!=s.Key);
+                if(c.Conflict || s.OutsideBody || s.OddEnding || s.Variant ||
+                    Math.Abs(s.X-s.PanelX)>.027*f.Height || s.CenterY<.382*f.Height ||
+                    s.CenterY>.438*f.Height || !r.Accept) continue;
+                // Separate from the overlay. A stable position can anchor a
+                // row without granting its ID for a later shared HUD icon.
+                if((!r.Card.Ambiguous || (r.Exact && s.Key.EndsWith("!"))) &&
+                    !r.IconConflict && r.Title>=.68 && r.Match>=.65 && r.Margin>=.20)
+                {
+                    c.HudAnchor=r.Card.Id;
+                    if(r.Exact && !r.Card.Ambiguous && (r.BodyLead || r.UniqueIcon))c.HudProof=r.Card.Id;
+                }
+                if(r.Exact)
+                {
+                    if(r.ConfirmedPlain) c.Exact=r.Card.Id;
+                    if(!r.Card.Ambiguous && r.Strong && r.Match>=.86 && r.Icon>=.82)
+                    {
+                        c.Exact=r.Card.Id;
+                        c.Alone=true;
+                    }
+                }
+                else if(r.Strong && !r.Card.Ambiguous && !db.Titles.Contains(s.Key) &&
+                    (s.Key.Length==0 || r.Title>=.68))
+                {
+                    c.Extra=r.Card.Id;
+                    c.WeakTitle=s.Key.Length!=0;
+                    c.X=(float)(s.PanelX/f.Width);
+                    c.Y=(float)(s.Top/f.Height-.055);
+                    c.Center=(float)(s.CenterY/f.Height);
+                }
+            }
+            return columns;
         }
 
         // Do not award extra title points for a two-glyph OCR fragment. It
@@ -434,6 +515,24 @@ namespace HexDesk
                 brief.Margins=results.Select(r=>r.Margin).ToArray();
                 brief.Text = "匹配度 · " + string.Join(" / ", results.Select((s,i) => Describe(s,i)));
                 bool existing = scene.Cards.Count == n;
+                // A transition can leave a geometrically perfect old title
+                // over a new description and icon. A single sparse or shared
+                // icon cannot overrule the text. Do not silently substitute
+                // another unrelated winner in the disagreement either.
+                if(frame.CardLayout==n && frame.IconScores!=null && frame.IconScores.Count==n &&
+                    frame.IconScores.Values.All(v=>v!=null && v.Count!=0))
+                for(int i=0;i<n;i++)
+                {
+                    var slot=slots[i];
+                    var r=results[i];
+                    if(slot.OutsideBody)continue;
+                    bool exactOther=db.Titles.Contains(slot.Key) && slot.Key!=r.Card.Key;
+                    bool repair=exactOther && r.Card.Ambiguous && r.Card.Stem==slot.Key && r.Accept && r.Supported;
+                    if(repair || (!r.Opposed && !(exactOther && r.Strong)))continue;
+                    scene.Cards.Clear();
+                    scene.Status="未确认场景，请手动核对";
+                    return;
+                }
                 if (existing)
                 {
                     // Preserve confirmed geometry and labels. Only a punctuation

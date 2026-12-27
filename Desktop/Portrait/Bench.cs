@@ -14,6 +14,8 @@ namespace HexDesk
             frame.Bench.Clear();
             if (frame.BenchSlots == null) return;
             Array.Clear(frame.BenchSlots,0,frame.BenchSlots.Length);
+            Array.Clear(frame.BenchDirect,0,10);
+            Array.Clear(frame.BenchSupport,0,10);
             if (bgra == IntPtr.Zero || !String.IsNullOrEmpty(frame.Error) ||
                 frame.BenchSlots.Length != 10 || frame.CardLayout != 0 ||
                 width < 960 || height < 540 || width > 10000 || height > 10000 ||
@@ -22,9 +24,13 @@ namespace HexDesk
 
             int minimum = BenchMatcher.RequiredSlots(frame.Lines, width, height);
             if (minimum < 0) return;
-            BenchMatcher.ReadLocked(frame.Bench, frame.BenchSlots, bgra, width, stride, Math.Max(1,minimum));
-            if (frame.Bench.Count == 0 && minimum == 0 && Math.Abs(width * 9 - height * 16) <= height / 4)
-                BenchMatcher.Read(frame.Bench, frame.BenchSlots, bgra, width, height, stride);
+            // A rejected duplicate must not reappear through the fixed-centre
+            // fallback, even when only one copy aligns with that grid.
+            int conflict=BenchMatcher.ReadLocked(frame.Bench, frame.BenchSlots, bgra, width, stride, Math.Max(1,minimum));
+            if (conflict==0 && frame.Bench.Count == 0 && minimum == 0 && Math.Abs(width * 9 - height * 16) <= height / 4)
+                conflict=BenchMatcher.Read(frame.Bench, frame.BenchSlots, bgra, width, height, stride);
+            if (frame.Bench.Count<10 && Math.Abs(width*9-height*16)<=height/4)
+                BenchMatcher.ProbeMissing(frame,bgra,width,stride,conflict);
         }
 
         private static class BenchMatcher
@@ -146,29 +152,36 @@ namespace HexDesk
                 return peak;
             }
 
-            private static int Locate(double[][] profiles, bool horizontal, out double offset, out double drift)
+            private static int Locate(double[][] profiles, bool horizontal, out double offset, out double drift,
+                int extendedMask=0)
             {
                 offset = drift = 0;
                 double best = 0;
                 int mask=0;
-                // Fit a single spacing adjustment across the row. Its outermost
-                // centre moves by at most 5.625 normalized pixels before translation.
-                int steps=horizontal?5:0;
+                // First fit within the original +/-1.25 spacing range. The
+                // extra range up to +/-2 needs eight complete frames, with
+                // evidence in both outer pairs and at the common height.
+                bool extended=extendedMask!=0;
+                int steps=extended?8:horizontal?5:0;
+                int center=profiles[0].Length/2;
                 for(int k=-steps;k<=steps;k++)
                 for (int d = -5; d <= 5; d++)
                 {
+                    if(extended && Math.Abs(k)<=5)continue;
                     int pairs = 0, visible=0;
                     double sum = 0;
                     for(int i=0;i<profiles.Length;i++)
                     {
                         int shift=d+(int)Math.Round((i-4.5)*k*.25);
-                        if(Math.Abs(shift)>8) continue;
+                        if(Math.Abs(shift)>(extended?14:8)) continue;
+                        if(extended && (extendedMask&(1<<i))==0)continue;
                         var p=profiles[i];
-                        double contrast = Math.Min(Edge(p, 11+shift), Edge(p, 59+shift));
+                        double contrast = Math.Min(Edge(p, center-24+shift), Edge(p, center+24+shift));
                         if (contrast >= 10) {pairs++;visible|=1<<i;}
                         sum += Math.Min(40, contrast);
                     }
                     if (pairs < 5 || sum < 80) continue;
+                    if(extended && (pairs<8 || (visible&3)==0 || (visible&(3<<8))==0))continue;
                     double strength = sum + 4*pairs - Math.Abs(d) - Math.Abs(k);
                     if (strength > best) { best = strength; offset = d; drift=k*.25; mask=visible; }
                 }
@@ -183,7 +196,9 @@ namespace HexDesk
                 var vertical = new double[10][];
                 for (int i=0; i<10; i++)
                 {
-                    horizontal[i] = new double[70];
+                    // Outermost displacement <= 4.5*2 + 5. Include both
+                    // neighbours and the preceding sample used in Edge.
+                    horizontal[i] = new double[80];
                     vertical[i] = new double[70];
                 }
                 // Normalize only the top band. Slot frames, including empty
@@ -196,31 +211,42 @@ namespace HexDesk
                     Marshal.Copy(IntPtr.Add(pixels, py*stride + left*4), row, 0, row.Length);
                     for (int i=0; i<10; i++)
                     {
-                        int origin = (int)Math.Round(Center(i)) - 35;
-                        for (int x=0; x<70; x++)
+                        int origin = (int)Math.Round(Center(i)) - 40;
+                        for (int x=0; x<80; x++)
                         {
                             int p = 4*((int)((origin+x+.5)*scale) - left);
                             double gray = (row[p]+6*row[p+1]+3*row[p+2])/320.0;
                             if (y >= 17 && y < 49) horizontal[i][x] += gray;
-                            if (x >= 19 && x < 51) vertical[i][y] += gray;
+                            if (x >= 24 && x < 56) vertical[i][y] += gray;
                         }
                     }
                 }
                 double ignored;
-                int mask=Locate(horizontal,true,out dx,out drift) & Locate(vertical,false,out dy,out ignored);
+                int verticalMask=Locate(vertical,false,out dy,out ignored);
+                int mask=Locate(horizontal,true,out dx,out drift) & verticalMask;
                 int frames=0;
                 while(mask!=0) {frames++;mask&=mask-1;}
+                if(frames<8 && verticalMask!=0)
+                {
+                    double offset,pitch;
+                    int extended=Locate(horizontal,true,out offset,out pitch,verticalMask);
+                    if(extended!=0)
+                    {
+                        dx=offset; drift=pitch; frames=0;
+                        while(extended!=0){frames++;extended&=extended-1;}
+                    }
+                }
                 return frames;
             }
 
-            internal static void ReadLocked(List<int> result, int[] slots, IntPtr pixels, int width,
+            internal static int ReadLocked(List<int> result, int[] slots, IntPtr pixels, int width,
                 int stride, int minimum)
             {
                 double scale = width / 1280.0, dx, dy, drift;
                 int frames=FindFrames(pixels,stride,scale,out dx,out dy,out drift);
-                if (frames<5) return;
+                if (frames<5) return 0;
                 if (frames<6) minimum=Math.Max(2,minimum);
-                ReadRow(result, slots, pixels, scale, scale, stride, dx, dy, true,drift);
+                int conflict=ReadRow(result, slots, pixels, scale, scale, stride, dx, dy, true,drift);
                 int count = 0;
                 foreach (int id in slots) if (id > 0) count++;
                 if (count < minimum)
@@ -228,6 +254,7 @@ namespace HexDesk
                     result.Clear();
                     Array.Clear(slots,0,slots.Length);
                 }
+                return conflict;
             }
             private sealed class Reference
             {
@@ -305,39 +332,113 @@ namespace HexDesk
 
             private static int Identify(double[] values)
             {
+                double confidence,margin;
+                int id=BestMatch(values,out confidence,out margin);
+                return confidence>=.90 && margin>=.12 ? id : 0;
+            }
+
+            private static int BestMatch(double[] values,out double confidence,out double margin)
+            {
+                confidence=margin=0;
                 if (values == null) return 0;
                 double best = 0, second = 0;
                 int id = 0;
+                double[] winner=null;
                 foreach (var entry in references)
                 {
                     double score = 0;
+                    double[] shape=null;
                     foreach (var v in entry.Features)
                     {
                         double dot = 0;
                         for (int i = 0; i < v.Length; i++) dot += values[i] * v[i];
-                        score = Math.Max(score, dot);
+                        if(dot>score){score=dot;shape=v;}
                     }
                     if (score > best)
                     {
                         second = best;
                         best = score;
                         id = entry.Id;
+                        winner=shape;
                     }
                     else second = Math.Max(second, score);
                 }
-                return best >= .90 && best - second >= .12 ? id : 0;
+                confidence=best; margin=best-second;
+                // Cross-fading two portraits may still yield a high score
+                // for the one with more contrast. Project out that template
+                // and veto a coherent second face in the remaining signal.
+                if(best>=.83 && best<.98 && margin>=.09)
+                {
+                    var residual=new double[values.Length];
+                    for(int i=0;i<values.Length;i++)residual[i]=values[i]-best*winner[i];
+                    double other=0;
+                    foreach(var entry in references)
+                    {
+                        if(entry.Id==id)continue;
+                        foreach(var v in entry.Features)
+                        {
+                            double dot=0;
+                            for(int i=0;i<v.Length;i++)dot+=residual[i]*v[i];
+                            other=Math.Max(other,dot);
+                        }
+                    }
+                    if(other>=.55*Math.Sqrt(1-best*best)){confidence=margin=0;return 0;}
+                }
+                return id;
             }
 
-            internal static void Read(List<int> result, int[] slots, IntPtr pixels, int width, int height, int stride)
+            // A fade or hover can remove the ring edges used for grid alignment.
+            // Test the fixed 16:9 centres independently. An empty/flat slot gives
+            // no vote. Loose evidence may only corroborate a recent exact identity.
+            internal static void ProbeMissing(ScanFrame f,IntPtr pixels,int width,int stride,int conflict)
             {
-                ReadRow(result,slots,pixels,width / 1280.0,height / 720.0,stride,0,0,false);
+                Prepare(Book.Heroes);
+                if (references.Count<2) return;
+                double scale=width/1280.0;
+                for(int slot=0;slot<10;slot++)
+                {
+                    if(f.BenchSlots[slot]!=0 || (conflict&(1<<slot))!=0)continue;
+                    double x=Center(slot)*scale,y=35*scale;
+                    var centre=Feature(pixels,stride,x,y,42*scale,42*scale);
+                    double score,margin;
+                    int candidate=BestMatch(centre,out score,out margin);
+                    if(candidate==0 || score<.83 || margin<.09 || Array.IndexOf(f.BenchSlots,candidate)>=0) continue;
+                    bool firm=score>=.92 && margin>=.13;
+                    int exact=0,support=0;
+                    for(int i=0;i<4;i++)
+                    {
+                        double u=x+(i==0?-1:i==1?1:0)*scale;
+                        double v=y+(i==2?-1:i==3?1:0)*scale;
+                        var feature=Feature(pixels,stride,u,v,42*scale,42*scale);
+                        int other=BestMatch(feature,out score,out margin);
+                        if(other==0 || score<.83 || margin<.09)continue;
+                        if(other!=candidate){support=exact=0;break;}
+                        support++;
+                        if(score>=.90 && margin>=.12)exact++;
+                    }
+                    if(support>=2)f.BenchSupport[slot]=candidate;
+                    if(firm && exact>=2)f.BenchDirect[slot]=candidate;
+                }
+                for(int i=0;i<10;i++)
+                {
+                    int id=f.BenchSupport[i];
+                    if(id<=0 || Array.IndexOf(f.BenchSupport,id)==Array.LastIndexOf(f.BenchSupport,id))continue;
+                    for(int j=i;j<10;j++)
+                        if(f.BenchSupport[j]==id) f.BenchSupport[j]=f.BenchDirect[j]=0;
+                }
             }
 
-            private static void ReadRow(List<int> result, int[] slots, IntPtr pixels, double sx, double sy,
+            internal static int Read(List<int> result, int[] slots, IntPtr pixels, int width, int height, int stride)
+            {
+                return ReadRow(result,slots,pixels,width / 1280.0,height / 720.0,stride,0,0,false);
+            }
+
+            private static int ReadRow(List<int> result, int[] slots, IntPtr pixels, double sx, double sy,
                 int stride, double dx, double dy, bool registered, double drift=0)
             {
                 Prepare(Book.Heroes);
-                if (references.Count < 2) return;
+                if (references.Count < 2) return 0;
+                int conflict=0;
                 // Ten 50px squares at the top of a 1280x720 client. Exclude
                 // the frame and the text below it, rescale to client pixels.
                 for (int slot = 0; slot < 10; slot++)
@@ -358,7 +459,7 @@ namespace HexDesk
                             double py = y + (j/5 - 1)*sy;
                             int alt = Identify(Feature(pixels,stride,px,py,42*sx,42*sy));
                             if (alt == 0) continue;
-                            if (id > 0 && id != alt) { id = 0; break; }
+                            if (id > 0 && id != alt) { conflict|=1<<slot; id = 0; break; }
                             id = alt;
                             matches++;
                         }
@@ -369,13 +470,15 @@ namespace HexDesk
                     {
                         // A repeated identity cannot safely identify either slot.
                         int prior=Array.IndexOf(slots,id);
-                        if(prior>=0) slots[prior]=0;
+                        if(prior>=0){slots[prior]=0;conflict|=1<<prior;}
+                        conflict|=1<<slot;
                         continue;
                     }
                     slots[slot]=id;
                     result.Add(id);
                 }
                 result.RemoveAll(id=>Array.IndexOf(slots,id)<0);
+                return conflict;
             }
         }
     }

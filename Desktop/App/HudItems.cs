@@ -38,7 +38,7 @@ namespace HexDesk
         private struct Hit
         {
             internal int X, Y, Size, Index;
-            internal float Value;
+            internal float Value, Margin;
         }
 
         // Only packaged artwork descriptors are cached. Every other buffer is call-local.
@@ -165,6 +165,42 @@ namespace HexDesk
             private static int Rect(ushort[] plane, int p, int dy, int dx)
             {
                 return unchecked((ushort)(plane[p]+plane[p+dy+dx]-plane[p+dx]-plane[p+dy]));
+            }
+
+            private int Light(int x,int y,int w,int h)
+            {
+                int p=y*pitch+x;
+                return (Rect(r,p,h*pitch,w)+2*Rect(g,p,h*pitch,w)+Rect(b,p,h*pitch,w))/(4*w*h);
+            }
+
+            // A blank cell must be a dark, quiet interior bounded by long, lighter
+            // rails. A flat patch of HUD background does not count as a slot.
+            internal bool Blank(int x,int y,int spacing)
+            {
+                int extent=(spacing*55+50)/100;
+                if (x<extent || y<extent || x+extent>=width || y+extent>=height) return false;
+                int gap=spacing/5, low=255, high=0, sum=0;
+                for(int j=-1;j<=1;j++)
+                for(int i=-1;i<=1;i++)
+                {
+                    int v=Light(x+i*gap-1,y+j*gap-1,2,2);
+                    if(v>60) return false;
+                    low=Math.Min(low,v); high=Math.Max(high,v); sum+=v;
+                }
+                if(high-low>24) return false;
+                int threshold=sum/9+10, sides=0;
+                for(int direction=-1;direction<=1;direction+=2)
+                {
+                    int vertical=0,horizontal=0;
+                    for(int t=spacing*36/100;t<=extent;t++)
+                    {
+                        vertical=Math.Max(vertical,Light(x+t*direction,y-gap,1,2*gap));
+                        horizontal=Math.Max(horizontal,Light(x-gap,y+t*direction,2*gap,1));
+                    }
+                    if(vertical>=threshold) sides++;
+                    if(horizontal>=threshold) sides++;
+                }
+                return sides>=3;
             }
 
             private static bool Normalize(float[] v,int n,int area)
@@ -326,7 +362,8 @@ namespace HexDesk
                 float second=0;
                 for (int j=0;j<icons.Length;j++)
                     if (j!=s.Index) second=Math.Max(second,Dot(icons[j].Detail,fine));
-                if (peak.Value-second>=.055f && Structure(icons[s.Index].Detail,fine)) hits.Add(peak);
+                peak.Margin=peak.Value-second;
+                if (peak.Margin>=.055f && Structure(icons[s.Index].Detail,fine)) hits.Add(peak);
             }
             Array.Clear(fine,0,fine.Length);
             Array.Clear(small,0,small.Length);
@@ -395,10 +432,78 @@ namespace HexDesk
             finally { Array.Clear(detail,0,detail.Length); }
         }
 
+        // A small icon may lose detail when normalized to 720p. Recheck only its
+        // original location, against all templates, without lowering the threshold.
+        private static bool ConfirmNative(IntPtr pixels,int w,int h,int stride,Hit hit,Icon[] icons)
+        {
+            double scale=h/720.0;
+            int size=(int)Math.Round(hit.Size*scale);
+            if(scale<1.4 || size>80) return false;
+            int radius=size/2+9, side=2*radius;
+            int left=w/2+(int)Math.Round((Left+hit.X)*scale)-radius;
+            int top=h-(int)Math.Round((H-hit.Y)*scale)-radius;
+            if(left<0 || top<0 || top+side>h || left+side>w) return false;
+            var local=new Patch(side,side);
+            var row=new byte[side*4];
+            var detail=new float[Cells*3];
+            var best=new float[Cells*3];
+            try
+            {
+                for(int y=0;y<side;y++)
+                {
+                    Marshal.Copy(IntPtr.Add(pixels,(top+y)*stride+4*left),row,0,row.Length);
+                    for(int x=0;x<side;x++) local.Set(x,y,row[4*x+2],row[4*x+1],row[4*x]);
+                }
+                float high=0;
+                var target=icons[hit.Index].Detail;
+                for(int y=radius-3;y<=radius+3;y++)
+                for(int x=radius-3;x<=radius+3;x++)
+                for(int d=size-6;d<=Math.Min(80,size+6);d++)
+                {
+                    if(!local.Describe(x,y,d,detail)) continue;
+                    float score=Dot(detail,target);
+                    if(score<=high) continue;
+                    high=score;
+                    Array.Copy(detail,best,detail.Length);
+                }
+                if(high<.91f || !Structure(target,best)) return false;
+                for(int i=0;i<icons.Length;i++)
+                    if(i!=hit.Index && high-Dot(best,icons[i].Detail)<.10f) return false;
+                return true;
+            }
+            finally
+            {
+                local.Clear(); Array.Clear(row,0,row.Length);
+                Array.Clear(detail,0,detail.Length); Array.Clear(best,0,best.Length);
+            }
+        }
+
+        // A single finished item can precede every other purchase. Require a stronger
+        // unique match plus the other five inventory wells, then let Monitor require
+        // consecutive observations. Do not retain coordinates or any pixel data.
+        private static int[] Single(Patch patch,Hit hit,Icon[] icons,IntPtr pixels,int w,int h,int stride)
+        {
+            var icon=icons[hit.Index];
+            if(!icon.Report || !GearCatalog.Legendary(icon.Id) || hit.Margin<.10f) return Empty;
+            for(int step=Math.Max(14,hit.Size);step<=Math.Min(45,(int)(hit.Size*1.30+1));step++)
+            for(int slot=0;slot<6;slot++)
+            {
+                int x=hit.X-slot%3*step, y=hit.Y-slot/3*step;
+                int bottom=H-y-step;
+                if(x+Left<3.65*step || x+Left>6.70*step || bottom<.74*step ||
+                    bottom>1.68*step || x<step/2 || x+2.5*step>W || y<step/2) continue;
+                int k=0;
+                for(;k<6;k++)
+                    if(k!=slot && !patch.Blank(x+k%3*step,y+k/3*step,step)) break;
+                if(k==6) return hit.Value>=.91f || ConfirmNative(pixels,w,h,stride,hit,icons)
+                    ? new[]{icon.Id} : Empty;
+            }
+            return Empty;
+        }
+
         private static int[] Fit(Patch patch,List<Hit> hits,Icon[] icons)
         {
-            // Search a rectangular 3 x 2 grid. Two distinct item artworks must agree on
-            // size and horizontal/vertical pitch. A lone icon is insufficient evidence.
+            // For a populated grid two different artworks must agree on size and pitch.
             if (hits.Count<2 || hits.Count>9) return Empty;
             var cells=new Hit[6];
             var best=new Hit[6];
@@ -474,7 +579,19 @@ namespace HexDesk
                 if (icons==null) return Empty;
                 patch=new Patch(W,H);
                 patch.Read(bgra,width,height,stride);
-                return Fit(patch,Locate(patch,icons),icons);
+                var hits=Locate(patch,icons);
+                // A larger search window over the same artwork and dark surround
+                // can produce a weak second peak. Never merge separate slots or ties.
+                if(hits.Count==2)
+                {
+                    int best=hits[0].Value>hits[1].Value?0:1;
+                    var a=hits[best]; var b=hits[1-best];
+                    if(a.Value>=.94f && a.Margin>=.12f && a.Value-b.Value>=.10f &&
+                        b.Size>a.Size && Math.Abs(a.X-b.X)<=a.Size*.4 && Math.Abs(a.Y-b.Y)<=a.Size*.4)
+                        hits.RemoveAt(1-best);
+                }
+                return hits.Count==1 ? Single(patch,hits[0],icons,bgra,width,height,stride)
+                    : Fit(patch,hits,icons);
             }
             catch (Exception) { return Empty; }
             finally { if (patch!=null) patch.Clear(); }

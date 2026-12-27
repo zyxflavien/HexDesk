@@ -403,7 +403,7 @@ namespace HexDesk
                 var entry = new Entry { Title = Grade(a.Rarity) + "  ·  " + Card(a.Id), Rarity = a.Rarity,
                     Sub = known ? Rates(stat.Win, stat.Pick, stat.Count) : "此英雄暂无单卡样本",
                     Match = owned.Contains(a.Id) ? 1 : 0 };
-                entry.Add(entry.Title + "    #" + a.Id, Kind.Heading);
+                entry.Add(entry.Title + "    #" + a.Id + (known && stat.Count > 0 ? "    全轮同色 " + stat.SameColorText : ""), Kind.Heading);
                 entry.Add("全轮次    " + entry.Sub, Kind.Highlight);
                 entry.Add(effects[a.Id].Description);
                 entry.Add("效果取自快照。动态数值以游戏内实际显示为准。", Kind.Muted);

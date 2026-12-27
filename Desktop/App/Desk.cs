@@ -21,11 +21,12 @@ namespace HexDesk
             internal bool Measured,Corrected;
             internal int Checks;
             internal readonly HashSet<int> SeenFamilies=new HashSet<int>();
+            internal readonly HashSet<int> Retired=new HashSet<int>();
             internal HashSet<int> Before;
             internal readonly HashSet<int> Once=new HashSet<int>(),Twice=new HashSet<int>();
         }
         private readonly List<Wave> waves=new List<Wave>();
-        private bool open,unclearTail,softEnd,playGap;
+        private bool open,unclearTail,softEnd,playGap,resumable;
         private int[] pending;
         private long pendingAt;
         private const long RerollGraceMs=5000;
@@ -36,6 +37,44 @@ namespace HexDesk
         internal bool Recovering => obscured>0;
         private int repeats,quiet;
         private long last;
+        // Never set Trusted from a single changed row. The subset is valid
+        // only for image voting, never display verification or old-wave recovery.
+        private int[] imageOnly=Array.Empty<int>();
+        private bool ImageOnly => imageOnly.Length!=0;
+        private int firstProof;
+        private int blanks;
+        private bool emptyShop,positiveSeen;
+        private long anchoredAt,confirmedAt;
+        private int confirmations;
+        private bool interrupted;
+        private bool EmptyFirst => waves.Count==1 && measured && lastCount==0 && blanks>=2 &&
+            !positiveSeen && stableCount==0 && seen.Count==0 && pending==null &&
+            waves[0].BeforeCount==0 && waves[0].Before!=null && waves[0].Before.Count==0 &&
+            !waves[0].Corrected && waves[0].Resolved==0 && waves[0].Checks==0 && waves[0].Once.Count==0;
+        private void ForgetAnchor()
+        {
+            anchoredAt=confirmedAt=0;confirmations=0;interrupted=false;
+        }
+        // Only a freshly corroborated complete row can bridge a short geometry-only gap.
+        // Partial reads cannot add support, change the anchor or renew its deadline.
+        private bool CanBridge(long now)=>confirmations>0 && EmptyFirst && open &&
+            now>confirmedAt && now-anchoredAt<=12000 && now-confirmedAt<=8000;
+
+        // A single changed column may qualify for a stricter first-slot check.
+        // This token belongs to this offer, not to any one-element hint array.
+        internal long FirstImageUntil(int[] hints,long now)
+        {
+            if(firstProof==0 || !ImageOnly || waves.Count!=1 || pending!=null || unclearTail ||
+                now<last || now-last>30000 || hints==null || hints.Length!=1 || hints[0]!=firstProof ||
+                imageOnly.Length!=1 || imageOnly[0]!=firstProof)return 0;
+            var row=waves[0];
+            if(row.Trusted || row.Corrected || row.Resolved!=0 || !row.Measured ||
+               row.BeforeCount!=0 || row.Before==null || row.Before.Count!=0 ||
+               !row.Ids.Contains(firstProof) || !imageOnly.Contains(firstProof))return 0;
+            return last+30000;
+        }
+        internal bool RequiresImage(int id)=>ImageOnly &&
+            (waves.Last().Ids.Contains(id) || waves.Last().Retired.Contains(id));
         internal int Revision {get; private set;}
         internal int[][] Rows => waves.Select(x=>x.Ids.ToArray()).ToArray();
         internal bool[] Verified => waves.Select(x=>x.Trusted).ToArray();
@@ -81,9 +120,26 @@ namespace HexDesk
         }
         // The entire history is a conflict check only. Build a disjoint set
         // per still-open wave, then share a single pixel pass across the sets.
-        internal int[] Scope(int[] held,Func<int,bool> ignored)
+        internal int[] Scope(int[] held,Func<int,bool> ignored)=>ScopeAt(held,ignored,-1);
+        internal int[] ScopeAt(int[] held,Func<int,bool> ignored,long now)
         {
             var occupied=new HashSet<int>(held.Select(CardFusion.IconFamily));
+            if(ImageOnly)
+            {
+                var row=waves.Last();
+                if(now>=0 && (now<last || now-last>30000) || unclearTail || pending!=null ||
+                    row.Corrected || row.Resolved!=0 || row.Trusted ||
+                    row.Ids.Concat(row.Retired).Any(id=>held.Contains(id) || ignored(id)))return Array.Empty<int>();
+                // Every column vetoes a rival even when it cannot nominate
+                // one. Include retired IDs and all prior offers, trusted or not.
+                var blocked=new HashSet<int>(waves.Take(waves.Count-1).SelectMany(w=>w.Ids)
+                    .Concat(waves.SelectMany(w=>w.Retired)).Select(CardFusion.IconFamily));
+                blocked.UnionWith(occupied);blocked.UnionWith(row.Before);
+                return imageOnly.Where(id=>{
+                    int family=CardFusion.IconFamily(id);
+                    return !blocked.Contains(family) && row.Ids.Count(c=>CardFusion.IconFamily(c)==family)==1;
+                }).ToArray();
+            }
             var hints=new List<int>();
             foreach(var group in Offered.GroupBy(CardFusion.IconFamily))
             {
@@ -102,7 +158,7 @@ namespace HexDesk
         }
         // A geometry-only frame is neither positive evidence nor a reroll.
         // Do not lose a verified row across the fade into combat or shop.
-        internal void LayoutOnly(int columns,long now,ScanFrame frame=null)
+        internal void LayoutOnly(int columns,long now,ScanFrame frame=null,bool first=false)
         {
             if(waves.Count!=0 && (open || softEnd) && pending==null && !unclearTail &&
                 now>=last && (now-last<=30000 || waves.Last().Once.Count>0 && now-last<=90000))
@@ -116,7 +172,10 @@ namespace HexDesk
                     return;
                 }
             }
-            Unclear(true);
+            resumable=false;
+            interrupted=first && CanBridge(now) && frame!=null && columns==waves[0].Ids.Length &&
+                VisionService.SafeRefresh(frame) && !CardFusion.ContradictsRow(frame,waves[0].Ids);
+            Unclear(true,interrupted);
         }
 
         private HudFilter Explain(int id,int[] held,Func<int,bool> ignored,HashSet<int> permitted)
@@ -124,11 +183,11 @@ namespace HexDesk
             if(ignored(id))return HudFilter.Undone;
             if(held.Contains(id))return HudFilter.Held;
             if(waves.Count==0 && !unclearTail)return HudFilter.NoHistory;
-            if(unclearTail || pending!=null || !waves.Last().Trusted)return HudFilter.Unverified;
+            if(unclearTail || pending!=null || !waves.Last().Trusted && !ImageOnly)return HudFilter.Unverified;
             int index=Order(id);
             if(index<0)return waves.Any(w=>w.Ids.Contains(id))?HudFilter.Repeated:HudFilter.Outside;
             var row=waves[index];
-            if(!row.Trusted)return HudFilter.Unverified;
+            if(!row.Trusted && !(ImageOnly && index==waves.Count-1 && imageOnly.Contains(id)))return HudFilter.Unverified;
             if(row.Ids.Any(x=>held.Contains(x) || ignored(x)))return HudFilter.Closed;
             int family=CardFusion.IconFamily(id);
             if(held.Any(x=>CardFusion.IconFamily(x)==family) || row.Before.Contains(family))
@@ -141,6 +200,13 @@ namespace HexDesk
         {
             int[] raw=f.HeldAugments;
             int count=f.HudRaw;
+            if(count!=0 || raw.Length!=0){positiveSeen=true;emptyShop=false;}
+            if(firstProof>0 && (count>1 || raw.Any(id=>id!=firstProof)))
+            {
+                firstProof=0;
+                imageOnly=Array.Empty<int>();
+            }
+            blanks=count==0 && raw.Length==0 && f.HudChecked && f.HudScanned ? Math.Min(2,blanks+1) : 0;
             if(count>=0 && count<=Book.MaxOwned && lastCount==count)
             {
                 stableCount=Math.Max(stableCount,count);
@@ -151,7 +217,8 @@ namespace HexDesk
                 if(!seen.Add(family))stable.Add(family);
             f.HudBeforeFilter=raw.ToArray();
             if(Recovering && (now<last || now-last>90000))Unclear(true);
-            var permitted=new HashSet<int>(Scope(held,ignored));
+            if(ImageOnly && (now<last || now-last>30000))imageOnly=Array.Empty<int>();
+            var permitted=new HashSet<int>(ScopeAt(held,ignored,now));
             f.HudFilters=raw.Select(id=>Explain(id,held,ignored,permitted)).ToArray();
             if(waves.Count==0 && !unclearTail)return 0;
             var current=waves.LastOrDefault();
@@ -163,14 +230,15 @@ namespace HexDesk
             var accepted=new HashSet<int>(raw.Where(x=>held.Contains(x) || ignored(x)));
             foreach(var batch in raw.Where(permitted.Contains).GroupBy(Order))
             {
-                if(batch.Key<0 || batch.Count()!=1)
+                if(batch.Key<0 || batch.Count()!=1 || ImageOnly && raw.Count(waves.Last().Ids.Contains)!=1)
                 {
                     foreach(int key in batch)f.HudFilters[Array.IndexOf(raw,key)]=HudFilter.Competing;
                     continue;
                 }
                 var row=waves[batch.Key];
                 int id=batch.First();
-                if(count<=row.BeforeCount || count>Book.MaxOwned)
+                if(count<=row.BeforeCount || count>Book.MaxOwned || ImageOnly &&
+                    (!f.HudScanned || !f.HudChecked || count!=row.BeforeCount+1 || count<=held.Length))
                 {
                     f.HudFilters[Array.IndexOf(raw,id)]=HudFilter.Count;
                     continue;
@@ -186,7 +254,7 @@ namespace HexDesk
                     accepted.Remove(id);
                     f.HudFilters[Array.IndexOf(raw,id)]=HudFilter.Count;
                 }
-            foreach(int id in fresh.Where(accepted.Contains))
+            foreach(int id in fresh.Where(id=>!ImageOnly && accepted.Contains(id)))
             {
                 var row=waves[Order(id)];
                 if(!row.Once.Add(id))row.Twice.Add(id);
@@ -213,6 +281,9 @@ namespace HexDesk
         }
         internal void Revoke(int id,bool correction=true)
         {
+            ForgetAnchor();emptyShop=false;
+            if(correction)positiveSeen=true;
+            if(ImageOnly && (correction || waves.Last().Ids.Contains(id)))imageOnly=Array.Empty<int>();
             foreach(var row in waves)if(row.Ids.Contains(id))
             {
                 row.Resolved=0;
@@ -233,14 +304,18 @@ namespace HexDesk
         internal bool Contains(int group,int id) => group>=0 && group<waves.Count && waves[group].Ids.Contains(id);
         internal void Reset()
         {
+            firstProof=0;imageOnly=Array.Empty<int>();
+            ForgetAnchor();emptyShop=positiveSeen=false;blanks=0;
             waves.Clear();seen.Clear();stable.Clear();lastCount=-1;stableCount=obscured=0;measured=false;
-            pending=null;playGap=softEnd=open=unclearTail=false;repeats=quiet=0;last=0;Revision++;
+            pending=null;resumable=playGap=softEnd=open=unclearTail=false;repeats=quiet=0;last=0;Revision++;
         }
         internal void Unbind()
         {
+            ForgetAnchor();emptyShop=false;blanks=0;positiveSeen=waves.Count>0;
+            firstProof=0;imageOnly=Array.Empty<int>();
             foreach(var row in waves){row.Trusted=false;row.Resolved=0;row.Catchup=0;row.Once.Clear();row.Twice.Clear();}
             seen.Clear();stable.Clear();lastCount=-1;stableCount=obscured=0;measured=false;
-            pending=null;playGap=softEnd=open=unclearTail=false;repeats=quiet=0;last=0;Revision++;
+            pending=null;resumable=playGap=softEnd=open=unclearTail=false;repeats=quiet=0;last=0;Revision++;
         }
         internal Action Save()
         {
@@ -252,8 +327,12 @@ namespace HexDesk
                 Revision++;
             };
         }
-        internal void Unclear(bool possibleDeal=false)
+        internal void Unclear(bool possibleDeal=false,bool keepAnchor=false)
         {
+            if(!keepAnchor)ForgetAnchor();
+            emptyShop=false;
+            firstProof=0;imageOnly=Array.Empty<int>();
+            if(!possibleDeal)resumable=false;
             if(Recovering)possibleDeal=true;
             obscured=0;pending=null;playGap=false;
             if(possibleDeal)unclearTail=true;
@@ -263,19 +342,117 @@ namespace HexDesk
         }
         internal void Battle(bool shop,bool combat=true)
         {
+            ForgetAnchor();
+            if(shop && (open || softEnd))emptyShop=EmptyFirst && !unclearTail;
             if(pending!=null)Unclear(true);
             if(shop)playGap=false;
             else if(combat && (open || softEnd))playGap=true;
             // Two combat-like frames can fit inside a single reroll animation.
             // A shop is a hard boundary even after a short gap.
-            if(shop){open=softEnd=false;repeats=quiet=0;return;}
-            if(open && ++quiet>=2){open=false;softEnd=true;repeats=quiet=0;}
+            if(shop){resumable=open=softEnd=false;repeats=quiet=0;return;}
+            if(open && ++quiet>=2)
+            {
+                resumable=repeats>=2 && !unclearTail;
+                open=false;softEnd=true;repeats=quiet=0;
+            }
         }
+        // A single replacement must follow consecutive verified full reads.
+        // No recovery across combat, a weak tail, a soft end or a correction.
+        private int Replacement(int[] ids,long now)
+        {
+            if(!open || repeats<2 || quiet!=0 || pending!=null || playGap || softEnd ||
+                unclearTail || Recovering || now<=last || now-last>4500)return -1;
+            var row=waves.Last();
+            if(!row.Trusted || row.Corrected || row.Resolved!=0 || row.Checks!=0 ||
+                row.Once.Count!=0 || row.Catchup!=0 || stableCount>row.BeforeCount ||
+                row.BeforeCount<waves.Count-1 ||
+                row.Ids.Length!=ids.Length || ids.Any(row.Retired.Contains))return -1;
+            int change=-1;
+            for(int i=0;i<ids.Length;i++)
+                if(ids[i]!=row.Ids[i]){if(change!=-1)return -1;change=i;}
+            return change;
+        }
+
+        // Called only for a complete but row-level approximate scene. The
+        // evidence is recomputed from this frame, never diagnostic scores.
+        internal bool Corroborated(ScanFrame f,Scene scene,long now,bool first=false)
+        {
+            if(f==null || scene==null || scene.Partial!=null || scene.Shop || scene.PracticeSurface ||
+                scene.Owned.Count!=0 || scene.Heroes.Count!=0 || scene.DraftContext ||
+                scene.PresentationOnly || !(scene.Status??"").Contains("近似") ||
+                scene.Status.Contains("冲突") || scene.Status.Contains("演示") || scene.Status.Contains("未确认") ||
+                f.CardLayout!=scene.Cards.Count || (f.CardLayout!=3 && f.CardLayout!=4) ||
+                !VisionService.SafeRefresh(f))return false;
+            var ids=scene.Cards.Select(c=>c.Id).ToArray();
+            int change=Replacement(ids,now);
+            bool bridge=first && CanBridge(now) && ids.Length==waves[0].Ids.Length;
+            if((change<0 && !bridge) || ids.Distinct().Count()!=ids.Length || ids.Any(id=>id<=0) ||
+                scene.Cards.Where((c,i)=>!(Math.Abs(c.X*f.Width-f.Width*.5-
+                    (i-(ids.Length-1)*.5)*.34*f.Height)<=.035*f.Height)).Any())return false;
+            CardFusion.Column[] columns;
+            try { columns=CardFusion.Columns(f); }
+            catch(ArgumentException) { return false; }
+            if(columns==null || !ids.SequenceEqual(columns.Select(c=>c.HudAnchor)) ||
+                CardFusion.ContradictsRow(f,ids))return false;
+            if(change<0)
+            {
+                var old=waves[0];
+                if(old.Ids.SequenceEqual(ids))
+                {
+                    if(now-confirmedAt<250)return false;
+                    confirmations++;confirmedAt=now;interrupted=false;
+                    Unclear(true,true);
+                    return true;
+                }
+                // Independent anchors in every physical column must repeat. Only
+                // the one new, independently exact column can nominate an icon.
+                if(interrupted || confirmations<2 || now-confirmedAt>3000 || now-confirmedAt<250 ||
+                    ids.Any(old.Retired.Contains))return false;
+                for(int i=0;i<ids.Length;i++)
+                    if(ids[i]!=old.Ids[i]){if(change!=-1)return false;change=i;}
+            }
+            if(change<0 || columns[change].HudProof!=ids[change])return false;
+            Full(ids,now,false);
+            imageOnly=bridge?new[]{ids[change]}:ids.Where((id,i)=>columns[i].HudProof==id).ToArray();
+            if(first && EmptyFirst)firstProof=ids[change];
+            return true;
+        }
+
+        // The normal exact-row path still uses ReliableDeal. Apply additional
+        // freshness and contradiction vetoes only when using the new shortcut.
+        internal void ObserveFull(int[] ids,long now,bool trusted,ScanFrame frame,bool fresh,bool first=false)
+        {
+            bool aligned=first && trusted && fresh && EmptyFirst && frame.CardLayout==ids.Length &&
+                VisionService.SafeRefresh(frame) && frame.IconScores!=null && !CardFusion.ContradictsRow(frame,ids);
+            // The very first offer may be visible before the first two empty
+            // inventory scans. Only resume a still-empty, aligned opening deal.
+            if(aligned && emptyShop && !open && !softEnd && now>last && now-last<=90000 &&
+                waves[0].Ids.Length==ids.Length && ids.Where((id,i)=>waves[0].Ids[i]==id).Count()>=2 &&
+                !ids.Any(waves[0].Retired.Contains))
+            {
+                open=true;last=now;waves[0].Measured=true;
+            }
+            Full(ids,now,trusted);
+            if(aligned && EmptyFirst && waves[0].Measured && waves[0].Ids.SequenceEqual(ids) &&
+                !ids.Any(waves[0].Retired.Contains))
+            {
+                anchoredAt=confirmedAt=now;confirmations=1;
+            }
+            if(!ImageOnly)return;
+            if(!fresh || !VisionService.SafeRefresh(frame) || frame.IconScores==null ||
+                frame.CardLayout!=0 && frame.CardLayout!=ids.Length || CardFusion.ContradictsRow(frame,ids))
+                imageOnly=Array.Empty<int>();
+        }
+
         internal void Full(int[] ids,long now,bool trusted)
         {
             if(ids==null || ids.Length<3 || ids.Length>4 || ids.Any(id=>id<=0) ||
                 ids.Distinct().Count()!=ids.Length){Unclear();return;}
+            firstProof=0;imageOnly=Array.Empty<int>();
+            emptyShop=false;ForgetAnchor();
+            int change=trusted?Replacement(ids,now):-1;
             obscured=0;
+            bool resume=false;
             if(softEnd)
             {
                 var prior=waves.Last();
@@ -283,8 +460,14 @@ namespace HexDesk
                     ids.Where((id,i)=>prior.Ids[i]==id).Count()>=2;
                 if(now-last<=RerollGraceMs || now-last<=12000 && aligned && prior.Resolved==0 &&
                     (prior.Ids.SequenceEqual(ids) || !prior.Once.Any() && stableCount<=prior.BeforeCount))open=true;
+                // A late exact read can confirm the same verified offer after
+                // a quiet fade. Never carry votes, changes or new slot evidence.
+                resume=open && resumable && playGap && trusted && prior.Trusted && now>=last &&
+                    prior.Resolved==0 && !prior.Corrected && prior.Ids.SequenceEqual(ids) &&
+                    prior.Checks==0 && prior.SeenFamilies.Count==0 &&
+                    lastCount==prior.BeforeCount && stableCount<=prior.BeforeCount;
             }
-            softEnd=false;
+            resumable=softEnd=false;
             if(open && now-last>18000)open=false;
             // Short consecutive deals may share the same round. Require an
             // intervening play frame, two disjoint stable rows and no weak tail.
@@ -319,6 +502,8 @@ namespace HexDesk
             Wave current=waves.Last();
             if(!current.Ids.SequenceEqual(ids))
             {
+                if(change>=0)imageOnly=ids.Where((id,i)=>i!=change).ToArray();
+                current.Retired.UnionWith(current.Ids.Except(ids));
                 current.Corrected=false;current.Checks=0;current.SeenFamilies.Clear();
                 current.Ids=ids.ToArray();current.Resolved=0;current.Once.Clear();current.Twice.Clear();
                 repeats=0;Revision++;
@@ -326,9 +511,11 @@ namespace HexDesk
             if(now-last>4500 || quiet>0 || !trusted)repeats=0;
             if(trusted)repeats=Math.Min(5,repeats+1);
             last=now;quiet=0;
-            if(current.Trusted!=(repeats>=2))
+            // Keep repeats at one on resume. Isolated reads cannot chain.
+            bool verified=resume || repeats>=2;
+            if(current.Trusted!=verified)
             {
-                current.Trusted=repeats>=2;if(!current.Trusted)current.Resolved=0;Revision++;
+                current.Trusted=verified;if(!current.Trusted)current.Resolved=0;Revision++;
             }
         }
     }
@@ -374,7 +561,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  2.1.2";
+            Text="海斗助手  2.1.6";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -420,7 +607,7 @@ namespace HexDesk
             query.WaveOf=offers.Order;
             query.MatchReset+=()=>{
                 ForgetSkin();Note(LogEvent.Reset);
-                bought.Clear();mutedGear.Clear();offers.Reset();BreakHud();hudNote=hudDetails="";restoreGrace=0;
+                bought.Clear();mutedGear.Clear();firstUnknown=false;offers.Reset();BreakHud();hudNote=hudDetails="";restoreGrace=0;
                 focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
                 ClearPortraitIssue();portraitScans=0;portraitNote="";
                 matchWindow=target!=null && target.MatchClient?target.Handle:IntPtr.Zero;matchEnded=false;
@@ -549,6 +736,7 @@ namespace HexDesk
             int conflict=bought.FirstOrDefault(x=>Incompatible(x,id,held));
             if (conflict>0) { Say("与已记的「"+GearCatalog.Name(conflict)+"」互斥，请先核对已购。");return; }
             mutedGear.Remove(id);bought.Add(id);
+            if(GearCatalog.Legendary(id) && !GearCatalog.Boots(id)) firstUnknown=false;
             PlanChanged("已记录第 "+bought.Count+" 件  "+GearCatalog.Name(id)+"    ·    仅作本局规划");
         }
         private void PlanChanged(string text)
@@ -563,7 +751,7 @@ namespace HexDesk
         {
             int hero=query.Hero.Id;
             int[] held=query.Owned;
-            string key=hero+"|"+string.Join(",",held)+"|"+string.Join(",",bought)+"|"+focus;
+            string key=RankData.Tier+"|"+hero+"|"+string.Join(",",held)+"|"+string.Join(",",bought)+"|"+focus;
             if (key==planKey) return;
             var fresh=GearPlanner.Build(planData,hero,held,bought.ToArray(),focus);
             // Removing a quest may invalidate earlier purchases. Never silently lose
@@ -581,7 +769,9 @@ namespace HexDesk
             // The compact overlay cannot always fit cross-hero attribution.
             plan=fresh;combos=pairs.Where(c=>!c.Detail.Contains("其他英雄参考")).ToArray();
             query.ShowLinks(pairs,fresh);
-            overlay.SetPlan(planData,fresh,combos);
+            // After a manual edit, request a fresh foreground shop frame. Do
+            // not repaint from old scene evidence while the user is in the app.
+            if (automatic && liveStage=="商店" && !updatingFromScan) next=0;
             planKey=key;
         }
         private void RecordOffer(Scene scene)

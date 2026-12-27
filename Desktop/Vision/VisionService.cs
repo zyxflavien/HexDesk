@@ -23,17 +23,19 @@ namespace HexDesk
     {
         public List<SeenCard> Cards = new List<SeenCard>();
         public List<int> Heroes = new List<int>();
-        internal readonly int[] BenchSlots = new int[10];
+        internal int[] BenchSlots = new int[10];
         internal int DraftWidth,DraftHeight;
         internal DraftLabel[] Choices = Array.Empty<DraftLabel>();
         internal int FocusHero;
         internal bool DraftEstimate;
-        internal bool DraftContext,StrongDraft,Choosing,LockedDraft,Stabilized,PickButtonAndHeader,RecheckingChoices;
+        internal bool PresentationOnly,DraftContext,StrongDraft,Choosing,LockedDraft,Stabilized,PickButtonAndHeader,RecheckingChoices;
         internal DraftLabel[] CenterNames=Array.Empty<DraftLabel>();
         internal Scene WithChoices(DraftLabel[] rows)
         {
             var copy=(Scene)MemberwiseClone();
             copy.Heroes=Heroes.Union(rows.Select(x=>x.Id)).ToList();
+            copy.PresentationOnly=true;
+            copy.BenchSlots=(int[])BenchSlots.Clone();
             copy.Choices=rows;
             copy.FocusHero=0;
             return copy;
@@ -57,8 +59,19 @@ namespace HexDesk
         internal readonly float Pitch;
         internal readonly int Columns;
         internal readonly bool Independent;
-        internal PartialLayout(ScanFrame frame, float pitch, List<SeenCard> cards,int columns,bool independent)
+        internal readonly bool Isolated;
+        private readonly WeakReference<ScanFrame> source;
+        internal bool From(ScanFrame frame)
         {
+            ScanFrame original;
+            return source.TryGetTarget(out original) && original==frame;
+        }
+        internal PartialLayout(ScanFrame frame,float pitch,List<SeenCard> cards,int columns,bool independent)
+            : this(frame,pitch,cards,columns,independent,false) {}
+        internal PartialLayout(ScanFrame frame,float pitch,List<SeenCard> cards,int columns,bool independent,bool isolated)
+        {
+            Isolated=isolated;
+            source=new WeakReference<ScanFrame>(frame);
             width = frame.Width;
             height = frame.Height;
             Pitch = pitch;
@@ -72,7 +85,7 @@ namespace HexDesk
         {
             return w == width && h == height && scene!=null && scene.Partial==this &&
                 (Columns==3 || Columns==4) && Pitch>0 && Pitch<1 &&
-                observed.Length>=2 && observed.Length<Columns && scene.Cards!=null &&
+                observed.Length>=(Independent && Isolated?1:2) && observed.Length<Columns && scene.Cards!=null &&
                 scene.Cards.Count==observed.Length && scene.Owned!=null && scene.Owned.Count == 0 &&
                 scene.Heroes!=null && scene.Heroes.Count==0 && !scene.Shop &&
                 scene.Cards.Select((c, i) => c != null && c.Id == observed[i].Id && c.X == observed[i].X &&
@@ -716,19 +729,21 @@ namespace HexDesk
             return Recover(current,previous);
         }
 
-        private static bool CurrentTitle(ScanFrame frame,Lexicon lex,Hit hit,int key)
+        private static bool CurrentTitle(ScanFrame frame,Lexicon lex,Hit hit,int key,CardFusion.Column evidence)
         {
             // A plain title whose twin differs by "!" is not trustworthy
             // during a transition. A broken final glyph is not punctuation evidence.
-            if(hit.Repaired || lex.Cards.ContainsKey(hit.Box.Token+"!") ||
+            if(hit.Repaired ||
+                (lex.Cards.ContainsKey(hit.Box.Token+"!") && (evidence==null || evidence.Exact!=hit.Id)) ||
                 hit.Box.Text.TrimEnd().TrimEnd('?','？','|','丨')!=hit.Box.Text.TrimEnd())return false;
             Dictionary<int,float> scores;
             if(frame.IconScores==null || !frame.IconScores.TryGetValue(key,out scores))return true;
             if(scores==null || scores.Count>512 ||
                 scores.Any(p=>p.Key<=0 || !(p.Value>=0 && p.Value<=1)))return false;
-            float own;
-            scores.TryGetValue(hit.Id,out own);
-            return !scores.Any(p=>p.Value>=.70f && p.Value>own+.08f);
+            int family=CardFusion.IconFamily(hit.Id);
+            float own=scores.Where(p=>CardFusion.IconFamily(p.Key)==family)
+                .Select(p=>p.Value).DefaultIfEmpty().Max();
+            return !scores.Any(p=>p.Value>=.70f && p.Value>own+.08f && CardFusion.IconFamily(p.Key)!=family);
         }
 
         // A layout-only observation or a prior ID never contributes a title.
@@ -736,7 +751,7 @@ namespace HexDesk
         private static Scene Recover(ScanFrame f,Scene previous)
         {
             if(f==null || f.Width<320 || f.Height<180 || f.Width>32768 || f.Height>32768 ||
-                f.Lines==null || f.Lines.Count<2 || !SafeRefresh(f))return null;
+                f.Lines==null || f.Lines.Count<(previous==null?1:2) || !SafeRefresh(f))return null;
             bool independent=previous==null;
             int w=f.Width,h=f.Height,n=independent?f.CardLayout:previous.Cards.Count;
             int detected=LayoutColumns(f);
@@ -772,6 +787,7 @@ namespace HexDesk
                 if(PracticeSurface(boxes) || HasShopSignal(boxes.Select(b=>b.Token)))return null;
                 var slots=new Hit[n];
                 var blocked=new bool[n];
+                var unreadable=new int[n];
                 bool same=false;
                 foreach(var b in boxes)
                 {
@@ -786,10 +802,13 @@ namespace HexDesk
                         // be resolved by preferring the previously known word.
                         if(slot>=0 && b.Height>=.011*h && b.Height<=.043*h &&
                             (independent?Math.Abs(y-.41f)<.024f:Math.Abs(old[slot].Y+.055f-top)<.012f))
+                        {
                             blocked[slot]=true;
+                            unreadable[slot]++;
+                        }
                         continue;
                     }
-                    if(slot<0 || slots[slot]!=null || b.Y<.12*h || b.Y>.81*h ||
+                    if(slot<0 || b.Y<.12*h || b.Y>.81*h ||
                         b.X<.055*w || b.X>.945*w || b.Height>.1*h || b.Right-b.Left>.33*w)return null;
                     if(independent)
                     {
@@ -799,28 +818,69 @@ namespace HexDesk
                     }
                     else if(Math.Abs(old[slot].Y+.055f-top)>.012f ||
                         (id!=old[slot].Id && old.Any(c=>c.Id==id)))return null;
+                    if(slots[slot]!=null)
+                    {
+                        // Conflicting titles during a native slot refresh. Never
+                        // choose either alternative or weaken the gridless path.
+                        var other=slots[slot].Box;
+                        if(!independent || blocked[slot] || Math.Abs(other.Y-b.Y)>.014*h ||
+                            Math.Abs(other.X-b.X)>.027*h || other.Left>=b.Right || b.Left>=other.Right)
+                            return null;
+                        blocked[slot]=true;
+                        continue;
+                    }
                     slots[slot]=new Hit{Id=id,Box=b,Repaired=fuzzy};
                 }
 
                 var found=slots.Where(t=>t!=null).ToArray();
-                if(found.Length<2 || found.Select(t=>t.Id).Distinct().Count()!=found.Length ||
+                if(found.Length<(independent?1:2) || found.Select(t=>t.Id).Distinct().Count()!=found.Length ||
                     found.Max(t=>t.Box.Height)>1.6f*found.Min(t=>t.Box.Height) ||
                     found.Max(t=>t.Box.Top)-found.Min(t=>t.Box.Top)>.027*h ||
                     (independent && found.Max(t=>t.Box.Y)-found.Min(t=>t.Box.Y)>.014*h))return null;
                 for(int i=1;i<found.Length;i++)if(found[i-1].Box.Right>=found[i].Box.Left)return null;
                 var result=new Scene();
+                var evidence=CardFusion.Columns(f);
+                bool alone=false,isolated=false;
                 for(int i=0;i<n;i++)
                 {
                     var hit=slots[i];
-                    if(hit==null || blocked[i] || !CurrentTitle(f,lex,hit,n*10+i))continue;
+                    var column=evidence==null?null:evidence[i];
+                    if(hit==null || blocked[i] || !CurrentTitle(f,lex,hit,n*10+i,independent?column:null) ||
+                        (column!=null && column.Conflict))continue;
+                    if(column!=null && column.Exact==hit.Id && column.Alone)alone=true;
+                    if(lex.Cards.ContainsKey(hit.Box.Token+"!"))isolated=true;
                     if(!independent && old[i].Id==hit.Id)same=true;
                     result.Cards.Add(new SeenCard{Id=hit.Id,Label=lex.Names[hit.Id],X=hit.Box.X/w,
                         Y=Math.Max(.065f,(float)hit.Box.Top/h-.055f),TitleCenter=hit.Box.Y/h});
                 }
+                // Require a literal title anchor. Never promote this overlay
+                // to a full result, even if all the remaining columns agree.
+                bool near=false;
+                if(independent && evidence!=null && result.Cards.Count>0)
+                {
+                    var more=new List<SeenCard>();
+                    for(int i=0;i<n;i++)
+                    {
+                        var c=evidence[i];
+                        bool weak=c.WeakTitle && slots[i]==null && unreadable[i]==1;
+                        if(c.Extra==0 || (blocked[i] && !weak) || (slots[i]!=null &&
+                            (!slots[i].Repaired || slots[i].Id!=c.Extra)))continue;
+                        if(result.Cards.Any(t=>t.Id==c.Extra) || more.Any(t=>t.Id==c.Extra))return null;
+                        more.Add(new SeenCard{Id=c.Extra,Label=lex.Names[c.Extra],X=c.X,Y=c.Y,TitleCenter=c.Center});
+                    }
+                    if(more.Count!=0 && result.Cards.Count+more.Count<n)
+                    {
+                        result.Cards.AddRange(more);
+                        result.Cards.Sort((a,b)=>a.X.CompareTo(b.X));
+                        isolated=near=true;
+                    }
+                }
                 int count=result.Cards.Count;
-                if(count<2 || count>=n || (!independent && !same))return null;
-                result.Status=(count==2?"仅识别两张":"仅识别三张")+" · 其余位置未确认";
-                result.Partial=new PartialLayout(f,pitch,result.Cards,n,independent);
+                if(count==1 && independent && alone)isolated=true;
+                else if(count<2 || count>=n || (!independent && !same))return null;
+                result.Status=(count==1?"仅识别一张":count==2?"仅识别两张":"仅识别三张")+
+                    (near?" · 含近似，请核对":"")+" · 其余位置未确认";
+                result.Partial=new PartialLayout(f,pitch,result.Cards,n,independent,isolated);
                 return result;
             }
             catch(ArgumentException){return null;}

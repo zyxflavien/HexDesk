@@ -13,6 +13,7 @@ namespace HexDesk
     internal sealed class AugmentExplorer : UserControl
     {
         internal event Action<int> HeroRequested;
+        internal int SelectedRound => round;
         // The default WinForms button renderer wraps short numeric labels
         // at fractional scales. Keep round and sample choices on a single line.
         private sealed class Segment : Button
@@ -134,6 +135,7 @@ namespace HexDesk
                     button.FlatAppearance.MouseOverBackColor=button.FlatAppearance.MouseDownBackColor=Ink.Panel;
                 }
             }
+            help.SetToolTip(headers[0],"英雄名下方为同色排名。"+QueryPane.RankHint);
             help.SetToolTip(headers[1],"英雄选择该卡后的观察胜率。点击切换排序。");
             help.SetToolTip(headers[2],"该英雄在同一快照中的整体胜率，含所有轮次。");
             help.SetToolTip(headers[3],"选卡胜率减去英雄整体胜率，单位为百分点。点击切换排序。");
@@ -329,7 +331,8 @@ namespace HexDesk
         private static string Describe(Observation row)
         {
             return row.Hero.Title+" · "+row.Hero.Name+"\n胜率 "+Percent(row.Card.Win)+"    选取率 "+
-                Percent(row.Card.Pick)+"    "+Sample(row.Card.Count)+"\n"+HeroComparison.For(row.Hero,row.Card).Detail;
+                Percent(row.Card.Pick)+"    "+Sample(row.Card.Count)+"\n"+HeroComparison.For(row.Hero,row.Card).Detail+
+                    "\n同色排名 "+row.Card.SameColorText+"  ·  "+QueryPane.RankHint;
         }
 
         private static Rectangle Box(int x,int y,int w,int h) => new Rectangle(D(x),D(y),D(w),D(h));
@@ -477,8 +480,11 @@ namespace HexDesk
             int size=middleWidth<490?28:32;
             Avatar(g,row.Hero.Id,new Rectangle(D(12),r.Y+(r.Height-D(size))/2,D(size),D(size)));
             string name=row.Hero.Name.Replace(" ","");
-            Write(g,name,new Rectangle(D(20+size),r.Y,D(edges[1]-20-size),r.Height),
+            int nameWidth=D(edges[1]-20-size), left=D(20+size), rankHeight=D(17);
+            Write(g,name,new Rectangle(left,r.Y,nameWidth,r.Height-rankHeight),
                 current?Mint:Ink.Text,middleWidth<490 && name.Length>=6?12:14,current);
+            Write(g,"同色 "+stat.SameColorText,new Rectangle(left,r.Bottom-rankHeight-D(1),nameWidth,rankHeight),
+                Rarity(active.Rarity),12);
             int font=middleWidth<500?13:14;
             Write(g,Percent(stat.Win),Cell(r,1),limited?Soft:Ink.Text,font,true,true);
             Write(g,Percent(row.Hero.Win),Cell(r,2),Soft,font,false,true);
@@ -512,10 +518,19 @@ namespace HexDesk
             }
             int center=band/2;
             Avatar(g,selected.Hero.Id,Box(14,center-21,42,42));
-            Write(g,selected.Hero.Name,Box(67,center-24,w-77,25),Ink.Text,17,true);
+            string who=selected.Hero.Name;
+            int width=w-146;
+            int size=TextRenderer.MeasureText(g,who,Face(17,true),Size.Empty,TextFormatFlags.NoPadding).Width<=D(width)?17:13;
+            Write(g,who,Box(67,center-24,width,25),Ink.Text,size,true);
+            Write(g,"同色 "+selected.Card.SameColorText,Box(w-82,center-24,72,25),
+                Rarity(active.Rarity),12,true,true);
             Write(g,"选取率 "+Percent(selected.Card.Pick)+"  ·  "+(round==0?"全轮":"第 "+round+" 轮"),
                 Box(67,center+2,w-74,22),Soft,13);
-            Heading(g,band,"分轮胜率","胜率  /  样本数");
+            Fill(g,Hot,Box(0,band,w,30));
+            Write(g,"轮次",Box(14,band,40,30),Ink.Text,13,true);
+            Write(g,"同色排名",Box(57,band,56,30),Soft,12);
+            Write(g,"胜率",Box(w-131,band,54,30),Soft,12,false,true);
+            Write(g,"样本",Box(w-78,band,64,30),Soft,12,false,true);
             for(int i=1;i<=4;i++)
             {
                 int y=band+30+(i-1)*line;
@@ -526,10 +541,11 @@ namespace HexDesk
                     Write(g,"暂无记录",Box(w-114,y,100,line),Soft,12,false,true);
                     continue;
                 }
-                int span=w-194;
+                Write(g,stat.SameColorText,Box(57,y,55,line),Rarity(active.Rarity),12,true);
+                int span=Math.Max(0,w-252);
                 var tint=stat.Count<1000?Gold:Mint;
-                Fill(g,Stroke,Box(59,y+line/2-2,span,4));
-                Fill(g,tint,Box(59,y+line/2-2,(int)Math.Round(span*stat.Win),4));
+                Fill(g,Stroke,Box(116,y+line/2-2,span,4));
+                Fill(g,tint,Box(116,y+line/2-2,(int)Math.Round(span*stat.Win),4));
                 Write(g,Percent(stat.Win),Box(w-131,y,54,line),Ink.Text,13,false,true);
                 Write(g,SampleLabel(stat.Count),Box(w-78,y,64,line),stat.Count<1000?Gold:Soft,12,false,true);
             }

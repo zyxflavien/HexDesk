@@ -24,6 +24,17 @@ namespace HexDesk
     public sealed class Stat
     {
         public int Id, Count;
+        public int SameColorRank, SameColorTotal;
+        public string SameColorText
+        {
+            get
+            {
+                if (Id <= 0 || Count <= 0 || SameColorRank <= 0 || SameColorRank > SameColorTotal)
+                    return "—";
+                return SameColorRank.ToString(CultureInfo.InvariantCulture) + "/" +
+                       SameColorTotal.ToString(CultureInfo.InvariantCulture);
+            }
+        }
         public double Win, Pick;
         public string Hint = "", Tier = "";
     }
@@ -107,6 +118,12 @@ namespace HexDesk
             public readonly List<Aug> Augments = new List<Aug>();
             public readonly Dictionary<int, string> Names = new Dictionary<int, string>();
             public readonly Dictionary<int, Page> Pages = new Dictionary<int, Page>();
+            // The reader fills the catalogue before publishing this snapshot.
+            public readonly Lazy<Dictionary<int, int>> Rarities;
+            public Snapshot()
+            {
+                Rarities = new Lazy<Dictionary<int, int>>(() => Augments.ToDictionary(a => a.Id, a => a.Rarity));
+            }
         }
 
         // Load publishes the complete snapshot at once. The UI shares the catalogues
@@ -182,12 +199,24 @@ namespace HexDesk
             if (round < 0 || round > 4 || !db.Pages.TryGetValue(heroId, out page))
                 return new List<Stat>();
             var rows = page.Rounds[round];
+            // HEXBOOK2 preserves ARAMKit's per-hero rank order. Count every
+            // observed row of each rarity before callers filter or sort the list.
+            var colors = db.Rarities.Value;
+            var totals = new int[4];
+            var ranks = new int[4];
+            foreach (var s in rows)
+                if (s.Count > 0) totals[colors[s.Id]]++;
             var result = new List<Stat>(rows.Length);
             foreach (var s in rows)
+            {
+                int color = colors[s.Id];
                 result.Add(new Stat {
                     Id = s.Id, Tier = s.Tier, Count = s.Count, Win = s.Win, Pick = s.Pick,
+                    SameColorRank = s.Count > 0 ? ++ranks[color] : 0,
+                    SameColorTotal = s.Count > 0 ? totals[color] : 0,
                     Hint = Hint(db, page, s.Id, owned)
                 });
+            }
             return result;
         }
 

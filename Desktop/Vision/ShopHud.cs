@@ -17,6 +17,7 @@ namespace HexDesk
         private int hero;
         private HashSet<int> selected;
         private bool stale;
+        internal bool CheckBought;
 
         internal ShopFeed(ArsenalData data, GearPlan plan, ComboRow[] rows)
         {
@@ -95,6 +96,50 @@ namespace HexDesk
         internal GearStep[] Slots;
         internal int Bought, Height;
         internal bool WrapReason,WrapAlternative,WrapWarning;
+        internal ShopCandidate[] Choices;
+        internal bool Compact,CheckBought;
+        internal int RowHeight { get { return Compact ? 35 : 49; } }
+        internal int ListY { get { return MoreCards.Length>0 ? 82 : 62; } }
+        internal int SlotsY { get { return ListY+(Choices.Length==0 ? 51 : 24+Choices.Length*RowHeight)+24; } }
+
+        // Snapshot the planner's order. No options or later purchases are
+        // promoted into the comparison when evidence is missing.
+        private static ShopCandidate[] Snapshot(GearPlan p,GearStep[] steps)
+        {
+            var result=new List<ShopCandidate>();
+            var first=steps.FirstOrDefault(x=>!x.Bought);
+            if(p.NextChoices==null || steps.Count(x=>x.Bought)==6) return result.ToArray();
+            var seen=new HashSet<int>(steps.Where(x=>x.Bought).Select(x=>x.Id));
+            foreach(var c in p.NextChoices.Take(3))
+            {
+                if(c==null || c.Id<=0 || string.IsNullOrWhiteSpace(c.Name) || !seen.Add(c.Id))
+                {
+                    if(result.Count==0) break;
+                    continue;
+                }
+                if(result.Count==0 && ((first!=null && first.Id!=c.Id) ||
+                    (!string.IsNullOrWhiteSpace(p.Next) && p.Next!=c.Name))) break;
+                bool observed=c.Count>0 && c.Win>=0 && c.Win<=1;
+                result.Add(new ShopCandidate{Id=c.Id,Name=c.Name,Reason=(c.Reason??"").Trim(),
+                    Count=observed?c.Count:0,Win=observed?c.Win:0,
+                    Pick=observed && c.Pick>=0 && c.Pick<=1 ? c.Pick : -1});
+            }
+            return result.ToArray();
+        }
+
+        internal static string Rate(double value)
+        {
+            if(!(value>=0 && value<=1)) return "—";
+            if(value>0 && value<.001) return "<0.1%";
+            return (100*value).ToString("0.0",CultureInfo.InvariantCulture)+"%";
+        }
+
+        internal static string WinText(ShopCandidate c) { return c.Count>0 ? Rate(c.Win) : "—"; }
+        internal static string SampleText(ShopCandidate c)
+        {
+            return c.Count==0 ? "暂无样本" : (c.Count<1000 ? "小样本  " : "")+
+                c.Count.ToString("N0",CultureInfo.InvariantCulture)+" 场  ·  选取 "+Rate(c.Pick);
+        }
 
         internal static Strip Create(Size size,uint dpi,Hero hero,int[] held,ShopFeed feed)
         {
@@ -103,14 +148,15 @@ namespace HexDesk
             var steps=(p.Steps ?? new GearStep[0]).Where(s=>s!=null && s.Id>0 &&
                 !string.IsNullOrWhiteSpace(s.Name)).Take(6).Select(s=>new GearStep {
                     Id=s.Id,Name=s.Name,Locked=s.Locked,Bought=s.Bought }).ToArray();
-            if(steps.Length==0 && string.IsNullOrWhiteSpace(p.Next) &&
+            var choices=Snapshot(p,steps);
+            if(choices.Length==0 && steps.Length==0 && string.IsNullOrWhiteSpace(p.Next) &&
                 string.IsNullOrWhiteSpace(p.Warning) && string.IsNullOrWhiteSpace(p.Summary)) return null;
             var lockItem=steps.FirstOrDefault(s=>s.Bought && s.Locked);
             bool destiny=held.Contains(3081);
             // Use the canonical name and only the explicitly confirmed ID.
             var names=held.OrderByDescending(c=>c==3081).Select(ShopFeed.Name).ToArray();
             var view=new ShopHud {
-                Data=feed.Data, Title=hero.Name, Slots=steps, Bought=steps.Count(s=>s.Bought),
+                Data=feed.Data, Title=hero.Name, CheckBought=feed.CheckBought, Slots=steps, Bought=steps.Count(s=>s.Bought),Choices=choices,
                 Cards=held.Length==0 ? "未记卡 · 仅基础路线，回助手补记" : string.Join("  /  ",names),
                 Next=p.Next ?? "", Reason=p.Reason ?? "", Alternative=p.Alternative ?? "",
                 Warning=destiny ? lockItem==null ? "命运之武器 · 首件传说装备无法出售" :
@@ -126,11 +172,9 @@ namespace HexDesk
                 view.Cards=string.Join("  /  ",names.Take(2));
                 view.MoreCards=string.Join("  /  ",names.Skip(2));
             }
-            if(view.Next.Length==0)
-            {
-                var open=steps.FirstOrDefault(s=>!s.Bought);
-                view.Next=open!=null ? open.Name : steps.Length==6 ? "六格已购齐" : "暂无下一件";
-            }
+            if(view.Bought==6) view.Next="六格已购齐";
+            else if(choices.Length>0) view.Next=choices[0].Name;
+            else if(view.Next.Length==0) view.Next="暂无下一件";
             if(destiny && !string.IsNullOrWhiteSpace(p.Warning))
             {
                 if(p.Warning.Contains("缺少可用有序首件")) view.Warning+=" · 缺少首件依据";
@@ -167,16 +211,22 @@ namespace HexDesk
             view.WrapReason=view.Reason.Length>22;
             view.WrapAlternative=view.Alternative.Length>20;
             view.WrapWarning=view.Warning.Length>22;
-            view.Height=295+(view.Warning.Length>0?29:0)+(chosen.Count>0 ? chosen.Count*44 : 25)+
-                (view.MoreCards.Length>0?20:0)+(view.WrapReason?19:0)+(view.WrapAlternative?19:0)+(view.WrapWarning?19:0);
             // Leave the central shop and the lower purchase strip free.
             float scale=Math.Min(3f,Math.Max(dpi/96f,size.Height/1050f));
-            scale=Math.Min(scale,Math.Min(size.Width*.238f/Width,size.Height*.665f/view.Height));
+            scale=Math.Min(scale,size.Width*.238f/Width);
+            view.Compact=scale<.8f || size.Height<650;
+            view.Height=view.SlotsY+105+(view.Warning.Length>0?(view.WrapWarning?48:29):0)+
+                24+(chosen.Count>0?chosen.Count*42:21)+9;
+            scale=Math.Min(scale,size.Height*.665f/view.Height);
             if(scale<.65f) return null;
             int width=(int)Math.Floor(Width*scale),height=(int)Math.Floor(view.Height*scale);
             int pad=Math.Max(5,(int)(14*scale));
             return new Strip { Shop=view, Scale=scale, Area=new Rectangle(size.Width-pad-width,pad,width,height),
-                Lines=new[]{view.Title,view.Cards,view.MoreCards,view.Next,view.Reason,view.Alternative,view.Warning}
+                // Include every visible value and icon ID in the existing repaint comparison.
+                Lines=new[]{view.Title,view.Cards,view.MoreCards,view.Next,view.Warning,view.CheckBought?"check":""}
+                    .Concat(choices.Length==0 ? new[]{view.Reason} : Array.Empty<string>())
+                    .Concat(choices.SelectMany(c=>new[]{c.Id.ToString(CultureInfo.InvariantCulture),
+                        c.Name,WinText(c),SampleText(c),c.Reason}))
                     .Concat(steps.Select(s=>s.Name)).Concat(view.Pairs).Concat(view.Details).ToArray() };
         }
     }
@@ -185,7 +235,7 @@ namespace HexDesk
     {
         private static void Slot(Graphics g,ShopHud hud,int index)
         {
-            int x=13+165*(index%2), y=134+37*(index/2);
+            int x=13+165*(index%2), y=hud.SlotsY+35*(index/2);
             var item=index<hud.Slots.Length ? hud.Slots[index] : null;
             bool next=item!=null && !item.Bought && item.Name==hud.Next;
             bool locked=item!=null && item.Bought && item.Locked;
@@ -210,18 +260,75 @@ namespace HexDesk
             string marker=locked ? "锁" : bought ? "购" : (index+1).ToString(CultureInfo.InvariantCulture);
             Caption(g,marker,label,y,18,33,12.5f,color,true,StringAlignment.Center);
             float room=x+157-label-18;
-            Caption(g,item.Name,label+18,y,room,33,Math.Min(13.5f,(room-9f)/item.Name.Length),
-                bought && !locked ? Silver : Paper,next || locked);
+            FitShop(g,item.Name,label+18,y,room,33,13.5f,bought && !locked ? Silver : Paper,next || locked);
+        }
+
+        private static float ShopWidth(Graphics g,string value,float px,bool bold)
+        {
+            using(var font=new Font("Microsoft YaHei UI",px,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
+                return g.MeasureString(value,font).Width;
+        }
+
+        private static void FitShop(Graphics g,string value,float x,float y,float width,float height,
+            float px,Color ink,bool bold=false,StringAlignment align=StringAlignment.Near)
+        {
+            if(string.IsNullOrEmpty(value) || width<2) return;
+            float want=ShopWidth(g,value,px,bold);
+            if(want>width-2) px*=Math.Max(.1f,(width-2)/want);
+            Caption(g,value,x,y,width,height,px,ink,bold,align);
+        }
+
+        private static void CompareRow(Graphics g,ShopHud v,int index)
+        {
+            var c=v.Choices[index];
+            bool lead=index==0;
+            int h=v.RowHeight,y=v.ListY+24+index*h;
+            Color accent=lead ? Jade : Silver;
+            using(var bg=new LinearGradientBrush(new Point(11,0),new Point(339,0),
+                lead?Color.FromArgb(17,77,76):Color.FromArgb(23,44,61),
+                lead?Color.FromArgb(14,54,62):Color.FromArgb(16,33,49)))
+                g.FillRectangle(bg,11,y,328,h-2);
+            if(lead) Edge(g,Jade,3,new PointF(12,y),new PointF(12,y+h-2));
+            Caption(g,(index+1).ToString(CultureInfo.InvariantCulture),14,y,22,h-2,
+                lead?17:14,accent,true,StringAlignment.Center);
+            int side=v.Compact?26:35;
+            var icon=new Rectangle(37,y+(h-2-side)/2,side,side);
+            if(v.Data!=null) v.Data.DrawIcon(g,c.Id,icon);
+            else Caption(g,c.Name.Substring(0,1),icon.X,icon.Y,side,side,15,Silver,true,StringAlignment.Center);
+            using(var rim=new Pen(Hue(accent,lead?210:90))) g.DrawRectangle(rim,icon);
+            int left=icon.Right+7;
+            int mainHeight=v.Compact?h-2:26;
+            int tag=v.Compact && c.Count>0 && c.Count<1000 ? 44 : 0;
+            FitShop(g,c.Name,left,y,255-left-tag,mainHeight,lead?17.5f:16,Paper,true);
+            if(tag>0) FitShop(g,"小样本",255-tag,y,tag,mainHeight,12,Amber,true);
+            FitShop(g,ShopHud.WinText(c),255,y,77,mainHeight,lead?20:18,
+                c.Count==0 ? Silver : lead ? Jade : Paper,true,StringAlignment.Far);
+            if(v.Compact) return;
+            string metrics=ShopHud.SampleText(c);
+            string reason=c.Reason;
+            float needed=ShopWidth(g,reason,10.5f,false)+3;
+            if(c.Count>=10000 && needed+ShopWidth(g,metrics,12,false)>332-left-9)
+                metrics=(c.Count/10000d).ToString("0.#",CultureInfo.InvariantCulture)+" 万场  ·  选取 "+ShopHud.Rate(c.Pick);
+            float right=Math.Min(198,ShopWidth(g,metrics,12,false)+3);
+            if(needed+right>332-left-5) right=Math.Min(right,Math.Max(right*.92f,332-left-5-needed));
+            FitShop(g,metrics,332-right,y+25,right,20,12,c.Count>0 && c.Count<1000?Amber:Silver,
+                false,StringAlignment.Far);
+            float room=332-right-left-5;
+            // Optional explanations must not displace a name, rate or sample.
+            if(needed>room && reason.Contains("·")) reason=reason.Substring(reason.LastIndexOf('·')+1).Trim();
+            if(reason.Length>0 && ShopWidth(g,reason,10,false)<=room)
+                FitShop(g,reason,left,y+25,room,20,12.5f,lead?Jade:Silver);
         }
 
         private static void Description(Graphics g,string value,int x,int y,int width,Color ink,bool bold,bool wrap)
         {
-            if(!wrap) { Caption(g,value,x,y,width,24,13,ink,bold); return; }
-            using(var font=new Font("Microsoft YaHei UI",13,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
-            using(var brush=new SolidBrush(ink))
-            using(var format=new StringFormat(StringFormatFlags.LineLimit) {
-                Trimming=StringTrimming.EllipsisCharacter, LineAlignment=StringAlignment.Center })
-                g.DrawString(value,font,brush,new RectangleF(x,y,width,43),format);
+            if(!wrap) { FitShop(g,value,x,y,width,24,13,ink,bold); return; }
+            int cut=value.LastIndexOf(" · ",StringComparison.Ordinal);
+            if(cut<6 || cut>24) cut=Math.Min(23,(value.Length+1)/2);
+            string tail=value.Substring(cut).TrimStart(' ','·');
+            if(tail.Length>26) tail=tail.Substring(0,14)+"…  详见助手";
+            FitShop(g,value.Substring(0,cut),x,y+1,width,21,13,ink,bold);
+            FitShop(g,tail,x,y+21,width,21,13,ink,bold);
         }
 
         private static void DrawShop(Graphics g,Strip strip)
@@ -241,29 +348,33 @@ namespace HexDesk
                 g.SetClip(shape,CombineMode.Intersect);
             }
             Edge(g,Jade,2.4f,new PointF(0,24),new PointF(0,10),new PointF(10,0),new PointF(108,0));
-            Caption(g,"出装路线",12,5,85,32,18,Paper,true);
-            Caption(g,v.Title,101,6,137,32,15,Jade,true);
-            Caption(g,"已购  "+v.Bought+" / 6",237,6,98,32,13.5f,Silver,false,StringAlignment.Far);
-            Caption(g,"已选",12,36,43,24,13,Silver);
-            Caption(g,v.Cards,54,36,284,24,v.Cards.Length>19?12.3f:14,Paper,true);
-            if(v.MoreCards.Length>0)
+            Caption(g,v.Choices.Length>0?"下一件推荐":"出装路线",12,4,112,32,18,Paper,true);
+            FitShop(g,v.Title,126,5,111,32,15,Jade,true);
+            Caption(g,"已购  "+v.Bought+" / 6",237,5,98,32,13.5f,Silver,false,StringAlignment.Far);
+            Caption(g,"已选",12,35,43,23,13,Silver);
+            FitShop(g,v.Cards,54,35,284,23,14,Paper,true);
+            if(v.MoreCards.Length>0) FitShop(g,v.MoreCards,54,55,284,23,14,Paper,true);
+            int y=v.ListY;
+            if(v.Choices.Length!=0)
             {
-                Caption(g,v.MoreCards,54,56,284,24,v.MoreCards.Length>19?12.3f:14,Paper,true);
-                g.TranslateTransform(0,20);
+                Caption(g,"推荐顺序",13,y,107,22,12.5f,Silver);
+                Edge(g,Hue(Silver,85),1,new PointF(80,y+11),new PointF(222,y+11));
+                Caption(g,"英雄单件胜率",224,y,110,22,13,Jade,true,StringAlignment.Far);
+                for(int i=0;i<v.Choices.Length;i++) CompareRow(g,v,i);
             }
-            int band=v.WrapReason?80:61;
-            using(var wash=new LinearGradientBrush(new Point(10,0),new Point(342,0),
-                Color.FromArgb(20,70,72),Color.FromArgb(15,41,53)))
-                g.FillRectangle(wash,11,66,328,band);
-            Edge(g,Jade,2.5f,new PointF(12,66),new PointF(12,66+band));
-            Caption(g,"下一件",19,68,58,32,14,Jade,true);
-            Caption(g,v.Next,79,67,255,34,v.Next.Length>12?16:21,Paper,true);
-            Description(g,v.Reason,19,100,312,Color.FromArgb(193,218,226),false,v.WrapReason);
-            if(v.WrapReason)g.TranslateTransform(0,19);
+            else
+            {
+                using(var bg=new SolidBrush(Color.FromArgb(15,54,62)))g.FillRectangle(bg,11,y,328,50);
+                FitShop(g,v.Next,18,y+1,314,26,17,Jade,true);
+                string hint=v.Bought==6?"可在助手中核对已购记录":v.Reason;
+                if(hint.Length>25) hint="更多出装依据见助手";
+                FitShop(g,hint,18,y+26,314,22,12.5f,Paper);
+            }
+            Caption(g,"六格路线",12,v.SlotsY-24,110,23,14,Jade,true);
+            Edge(g,Hue(Silver,85),1,new PointF(88,v.SlotsY-12),new PointF(v.CheckBought?166:335,v.SlotsY-12));
+            if(v.CheckBought) Caption(g,"关店后自动核对已购",170,v.SlotsY-24,165,23,13.5f,Silver,false,StringAlignment.Far);
             for(int i=0;i<6;i++) Slot(g,v,i);
-            Caption(g,"备选",12,244,42,v.WrapAlternative?43:23,13,Silver);
-            Description(g,v.Alternative.Length==0?"暂无备选":v.Alternative,54,244,283,Paper,false,v.WrapAlternative);
-            int y=v.WrapAlternative?289:270;
+            y=v.SlotsY+105;
             if(v.Warning.Length>0)
             {
                 using(var bg=new SolidBrush(Color.FromArgb(58,45,33)))g.FillRectangle(bg,12,y,326,v.WrapWarning?44:25);
@@ -272,15 +383,15 @@ namespace HexDesk
             }
             Caption(g,"海克斯组合",12,y,110,23,14.5f,Jade,true);
             Edge(g,Hue(Silver,85),1,new PointF(104,y+12),new PointF(335,y+12));
-            y+=23;
-            if(v.Pairs.Length==0)Caption(g,"暂无可展示组合",12,y,321,19,13,Silver);
-            for(int i=0;i<v.Pairs.Length;i++,y+=44)
+            y+=24;
+            if(v.Pairs.Length==0)Caption(g,"暂无可展示组合",12,y,321,21,13,Silver);
+            for(int i=0;i<v.Pairs.Length;i++,y+=42)
             {
                 Color tag=v.Labels[i]=="已成型"?Jade:v.Labels[i]=="可补"?Amber:Silver;
-                using(var chip=new SolidBrush(Hue(tag,29)))g.FillRectangle(chip,13,y+3,54,20);
-                Caption(g,v.Labels[i],13,y+2,54,22,12.5f,tag,true,StringAlignment.Center);
-                Caption(g,v.Pairs[i],72,y,264,24,v.Pairs[i].Length>19?12:14,Paper,true);
-                Caption(g,v.Details[i],72,y+21,265,19,12.5f,v.Labels[i]=="跨英雄" ? Amber : Silver);
+                using(var chip=new SolidBrush(Hue(tag,29)))g.FillRectangle(chip,13,y+2,54,20);
+                Caption(g,v.Labels[i],13,y+1,54,22,12.5f,tag,true,StringAlignment.Center);
+                FitShop(g,v.Pairs[i],72,y,264,22,14,Paper,true);
+                FitShop(g,v.Details[i],72,y+21,265,20,12.5f,v.Labels[i]=="跨英雄" ? Amber : Silver);
             }
             g.Restore(state);
         }

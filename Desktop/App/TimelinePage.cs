@@ -26,11 +26,11 @@ namespace HexDesk
             internal DateTime Time;
             internal string Kind, Outcome, Mode, Layer, Reason, Bench, Choice, Sidebar, Source,Identity;
             internal int SkillSlots, Hits;
-            internal string Hud,Filtered;
+            internal string Hud,Filtered,Equipment;
             internal int HudRaw,HudAmbiguous,HudEvidence,HudAdded,HudText;
             internal int[] HudCandidates,HudDiagnostics;
-            internal bool HudScanned;
-            internal int Hero, Round, Ms, Flags, Layout, BenchLabels, ChoiceLabels, SidebarLabels, SidebarCandidates, SidebarHeld, Index, Section, Changed;
+            internal bool HudScanned,LevelAssisted;
+            internal int Hero, Round, Level, Ms, Flags, Layout, BenchLabels, BenchHeld, BenchRecovered, BenchCandidates, ChoiceLabels, SidebarLabels, SidebarCandidates, SidebarHeld, Index, Section, Changed;
             internal int[] Cards, Held, Choices, Slots;
             internal bool Approximate, BreakAfter, Dropped;
         }
@@ -143,6 +143,30 @@ namespace HexDesk
             }
             return string.Join("，",parts);
         }
+        private static readonly string[] ItemLabels={
+            "待复核","已记入","之前已记","已撤销","首件待手选","互斥","已满","暂不支持"
+        };
+        private static string EquipmentDetail(Dictionary<string,object> d)
+        {
+            var ids=Ids(d,"itemCandidates",6);
+            var votes=Ids(d,"itemVotes",6);
+            object obj;
+            if(ids.Length!=votes.Length || !d.TryGetValue("itemReasons",out obj))return "";
+            var values=obj as object[];
+            if(values==null || values.Length!=ids.Length)return "";
+            if(ids.Length==0)return "无可靠候选";
+            var names=Enum.GetNames(typeof(ItemCheck));
+            var parts=new List<string>();
+            for(int i=0;i<ids.Length;i++)
+            {
+                int index=Array.IndexOf(names,values[i] as string);
+                if(index<0 || index>=ItemLabels.Length || votes[i]>3)return "";
+                string name=GearCatalog.Name(ids[i]);
+                if(string.IsNullOrEmpty(name))return "";
+                parts.Add(name+" "+ItemLabels[index]+" ("+votes[i]+"/3)");
+            }
+            return string.Join("，",parts);
+        }
         private static readonly string[] HudReasons={
             "共图缺候选","共图多候选","分差不足","颜色冲突","图案不足","重复或布局冲突","候选辅助","局部补位"
         };
@@ -175,9 +199,9 @@ namespace HexDesk
             var e=new Entry {
                 Kind=Code(d,"event",EventNames), Time=utc, Ms=Number(d,"ms",int.MaxValue,-1),
                 Reason=Code(d,"reason",Reasons), Outcome=Code(d,"result",Reasons), Mode=Code(d,"mode",Modes),
-                Hero=Number(d,"hero",int.MaxValue), Round=Number(d,"round",4), Layout=Number(d,"layout",4),
+                Hero=Number(d,"hero",int.MaxValue), Round=Number(d,"round",4), Level=Number(d,"level",18), LevelAssisted=Flag(d,"levelAssisted",true), Layout=Number(d,"layout",4),
                 Changed=Number(d,"changedMask",15),
-                Filtered=FilteredIcons(d),Hud=Code(d,"hudReason",Inventory),HudScanned=Flag(d,"hudScanned",true),
+                Filtered=FilteredIcons(d),Equipment=EquipmentDetail(d),Hud=Code(d,"hudReason",Inventory),HudScanned=Flag(d,"hudScanned",true),
                 HudRaw=Number(d,"hudRawHits",64),HudAmbiguous=Number(d,"hudAmbiguous",64),
                 HudDiagnostics=HudReasonsOf(d),HudCandidates=Ids(d,"hudCandidates",6),HudText=Number(d,"hudTextCount",6),
                 HudEvidence=Number(d,"hudEvidence",3),HudAdded=Number(d,"hudAdded",6),
@@ -186,6 +210,8 @@ namespace HexDesk
                 Sidebar=Code(d,"sidebarReason",Draft), SidebarLabels=Number(d,"sidebarLabels",5,-1),
                 SidebarHeld=Number(d,"sidebarHeld",5,0), SidebarCandidates=Number(d,"sidebarCandidates",5,0),
                 Bench=Code(d,"benchReason",Draft), Choice=Code(d,"choiceReason",Draft),
+                BenchHeld=Number(d,"benchHeld",10), BenchRecovered=Number(d,"benchRecovered",10),
+                BenchCandidates=Number(d,"benchCandidates",10,-1),
                 BenchLabels=Number(d,"benchLabels",32,-1), ChoiceLabels=Number(d,"choiceLabels",3,-1),
                 Approximate=Flag(d,"approximate",true), Dropped=Number(d,"dropped",int.MaxValue)>0,
                 Cards=Ids(d,"cards",4), Held=Ids(d,"held",6), Slots=Ids(d,"bench",32), Choices=Ids(d,"choices",3)
@@ -666,11 +692,14 @@ namespace HexDesk
         {
             var lines=new List<string> {Local(e,"yyyy/MM/dd HH:mm:ss.fff")+"  "+Mode(e)+"  "+Title(e),
                 HeroName(e)+(e.Round==0 ? "" : "  第 "+e.Round+" 轮")};
+            if (e.Level>0) lines.Add("本帧等级  "+e.Level);
+            if (e.LevelAssisted) lines.Add("轮次依据  等级和新一批选卡");
             if (e.Hero>0 && e.Identity!="") lines.Add("本人来源  "+Sources[e.Identity]);
             if (e.Source!="") lines.Add(Evidence(e));
             if(e.Hud!="")
             {
                 lines.Add(InventoryDetail(e));
+                if(!string.IsNullOrEmpty(e.Equipment))lines.Add("装备  "+e.Equipment);
                 if(e.HudScanned)lines.Add("候选 "+e.HudCandidates.Length+"，待区分 "+e.HudAmbiguous+"，文字 "+e.HudText);
                 if(e.HudScanned && !string.IsNullOrEmpty(e.Filtered))lines.Add("筛选前 "+e.Filtered);
                 if(e.HudScanned && e.HudDiagnostics!=null && e.HudDiagnostics.Any(n=>n>0))
@@ -687,7 +716,8 @@ namespace HexDesk
             if (e.SidebarLabels>=0)
             {
                 lines.Add("左侧  "+LabelState(e.Sidebar,e.SidebarLabels)+"，当帧候选 "+e.SidebarCandidates+"，暂留 "+e.SidebarHeld);
-                lines.Add("备战席  "+LabelState(e.Bench,e.BenchLabels));
+                lines.Add("备战席  "+LabelState(e.Bench,e.BenchLabels)+(e.BenchCandidates<0?"":"，原始 "+
+                    e.BenchCandidates+"，复核 "+e.BenchRecovered+"，暂留 "+e.BenchHeld));
                 lines.Add("中央  "+LabelState(e.Choice,e.ChoiceLabels));
             }
             else if (e.Bench!="" || e.Choice!="") lines.Add(Summary(e));
@@ -776,6 +806,7 @@ namespace HexDesk
 
             int row=top+57;
             string stateLine=entry.Layer=="" ? "未记录浮窗状态" : "浮窗 "+entry.Layer;
+            if (entry.Level>0) stateLine+="   ·   "+entry.Level+" 级";
             if (entry.Ms>=0) stateLine+="   ·   "+entry.Ms+" ms";
             if (entry.Reason!="" && entry.Reason!="None" && entry.Reason!=entry.Outcome) stateLine+="   ·   "+Reasons[entry.Reason];
             Write(g,"状态",Box(inset,row,56,24),Soft,14);

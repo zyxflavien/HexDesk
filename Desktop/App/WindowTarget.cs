@@ -100,6 +100,13 @@ namespace HexDesk
         {
             return Exists() && Native.IsWindowVisible(Handle) && !Native.IsIconic(Handle);
         }
+        internal bool ReplacesDestroyed(WindowTarget other)
+        {
+            uint unused;
+            return other!=null && !Synthetic && !other.Synthetic && MatchClient && other.MatchClient &&
+                Handle!=other.Handle && pid!=0 && pid==other.pid && title==other.title && kind==other.kind &&
+                Native.GetWindowThreadProcessId(other.Handle,out unused)==0 && Exists();
+        }
         internal bool SameAs(WindowTarget other)
         {
             return other!=null && Handle==other.Handle && tid==other.tid && pid==other.pid &&
