@@ -1589,6 +1589,12 @@ namespace HexDesk
             int retry;
             lastApplied="";
             long until;
+            if (front && overlay.Visible && continuity.Hold(selected,bounds,frame,scene,now,out until))
+            {
+                lastBounds=bounds;expires=until;
+                lastResult+="  ·  短暂保留提示并快速复核";
+                return CardContinuity.RetryMs;
+            }
             if (front && continuity.WatchLayout(selected,bounds,frame,scene,now,out until,out retry))
             {
                 lastBounds=bounds;expires=until;
@@ -1605,6 +1611,17 @@ namespace HexDesk
                     lastResult+="  ·  正在复核卡面";
                     return retry;
                 }
+            }
+            if (front && (scene==null || CardContinuity.Ambiguous(scene)) &&
+                continuity.KeepQuickRetry(selected,bounds,now))
+            {
+                ForgetDraft();
+                bool wasVisible=overlay.Visible;
+                if (expires!=0 || wasVisible) overlay.Clear();
+                if (wasVisible) Note(LogEvent.Overlay,LogReason.Changed);
+                expires=0;
+                if (automatic) lastResult+="  ·  自动监测仍开启";
+                return CardContinuity.RetryMs;
             }
             HideOverlay();
             if (automatic) lastResult+="  ·  自动监测仍开启";
