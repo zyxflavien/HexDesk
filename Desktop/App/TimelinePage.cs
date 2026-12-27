@@ -24,9 +24,9 @@ namespace HexDesk
         private sealed class Entry
         {
             internal DateTime Time;
-            internal string Kind, Outcome, Mode, Layer, Reason, Bench, Choice, Source,Identity;
+            internal string Kind, Outcome, Mode, Layer, Reason, Bench, Choice, Sidebar, Source,Identity;
             internal int SkillSlots, Hits;
-            internal int Hero, Round, Ms, Flags, Layout, BenchLabels, ChoiceLabels, Index, Section, Changed;
+            internal int Hero, Round, Ms, Flags, Layout, BenchLabels, ChoiceLabels, SidebarLabels, SidebarCandidates, SidebarHeld, Index, Section, Changed;
             internal int[] Cards, Held, Choices, Slots;
             internal bool Approximate, BreakAfter, Dropped;
         }
@@ -63,7 +63,7 @@ namespace HexDesk
             {"None","未记录"},{"Shown","已显示"},{"Hidden","浮窗已关"},{"Imported","导入图片"},
             {"SizeMismatch","尺寸不符"},{"UnsupportedGrid","不支持此布局"},{"NoReliableSlot","无可靠槽位"},
             {"Stabilized","短时补稳"},{"Held","短暂保留"},{"Rechecking","三选一重新复核"},
-            {"NoChoiceRow","未确认三选一"},{"NoData","无统计"},{"Obstructed","受遮挡"},
+            {"NoSidebar","无可靠左侧位置"},{"NoChoiceRow","未确认三选一"},{"NoData","无统计"},{"Obstructed","受遮挡"},
             {"Layout","布局不符"},{"Conflict","识别冲突"},{"Unconfirmed","待确认"}
         };
         private static readonly Dictionary<string,string> Sources=new Dictionary<string,string> {
@@ -133,6 +133,8 @@ namespace HexDesk
                 Changed=Number(d,"changedMask",15),
                 Source=Code(d,"selfSource",Sources),Identity=Code(d,"identity",Sources),
                 SkillSlots=Number(d,"skillSlots",4),Hits=Number(d,"hits",3),
+                Sidebar=Code(d,"sidebarReason",Draft), SidebarLabels=Number(d,"sidebarLabels",5,-1),
+                SidebarHeld=Number(d,"sidebarHeld",5,0), SidebarCandidates=Number(d,"sidebarCandidates",5,0),
                 Bench=Code(d,"benchReason",Draft), Choice=Code(d,"choiceReason",Draft),
                 BenchLabels=Number(d,"benchLabels",32,-1), ChoiceLabels=Number(d,"choiceLabels",3,-1),
                 Approximate=Flag(d,"approximate",true), Dropped=Number(d,"dropped",int.MaxValue)>0,
@@ -150,7 +152,8 @@ namespace HexDesk
                     e.Reason=="Unreadable" || (e.Cards.Length>0 && e.Cards.Length<e.Layout)) e.Flags|=Miss;
                 if (e.Ms>=SlowMs) e.Flags|=Slow;
                 if (e.Mode!="Import" && !Flag(d,"overlayOn",false) &&
-                    (Missing(e.Bench,e.BenchLabels,e.Slots.Length) ||
+                    (Missing(e.Sidebar,e.SidebarLabels,e.SidebarCandidates) ||
+                     Missing(e.Bench,e.BenchLabels,e.Slots.Length) ||
                      Missing(e.Choice,e.ChoiceLabels,e.Choices.Length==3 ? 3 : 0))) e.Flags|=NoLabel;
             }
             return e;
@@ -321,7 +324,7 @@ namespace HexDesk
             }
             hint.SetToolTip(choices[1],"卡面未读出、只读到部分候选或识别冲突。没有候选的帧不算漏识。");
             hint.SetToolTip(choices[2],"窗口失焦事件及因失焦未能完成的识别或浮窗变化。");
-            hint.SetToolTip(choices[3],"备战席或三选一标签不足、受遮挡、缺统计或布局不符。不计主动关闭浮窗。");
+            hint.SetToolTip(choices[3],"左侧、备战席或三选一标签不足、受遮挡、缺统计或布局不符。不计主动关闭浮窗。");
             hint.SetToolTip(choices[4],"一次识别耗时至少 1,000 毫秒。该值不代表游戏帧率。");
             RebuildPeriods();
             Arrange();
@@ -572,6 +575,9 @@ namespace HexDesk
 
         private static string Summary(Entry e)
         {
+            if (e.SidebarLabels>=0)
+                return "左侧 "+e.SidebarLabels+(e.SidebarHeld>0?"（暂留 "+e.SidebarHeld+"）":"")+
+                    "  ·  备战席 "+Math.Max(0,e.BenchLabels)+"  ·  中央 "+Math.Max(0,e.ChoiceLabels);
             if (e.Bench!="" || e.Choice!="")
                 return "备战席 "+LabelState(e.Bench,e.BenchLabels)+"   ·   三选一 "+LabelState(e.Choice,e.ChoiceLabels);
             if (e.Outcome=="DealChanged" && e.Changed!=0)
@@ -613,7 +619,13 @@ namespace HexDesk
             if (e.Slots.Length>0) lines.Add("备战席  "+Names(e.Slots,true));
             if (e.Choices.Length>0) lines.Add("三选一  "+Names(e.Choices,true));
             if (e.Held.Length>0) lines.Add("已选记录  "+Names(e.Held));
-            if (e.Bench!="" || e.Choice!="") lines.Add(Summary(e));
+            if (e.SidebarLabels>=0)
+            {
+                lines.Add("左侧  "+LabelState(e.Sidebar,e.SidebarLabels)+"，当帧候选 "+e.SidebarCandidates+"，暂留 "+e.SidebarHeld);
+                lines.Add("备战席  "+LabelState(e.Bench,e.BenchLabels));
+                lines.Add("中央  "+LabelState(e.Choice,e.ChoiceLabels));
+            }
+            else if (e.Bench!="" || e.Choice!="") lines.Add(Summary(e));
             if (e.Dropped || e.BreakAfter) lines.Add("相邻记录有缺口");
             return string.Join("\r\n",lines);
         }
@@ -712,6 +724,7 @@ namespace HexDesk
 
             string explanation;
             if (entry.Dropped || entry.BreakAfter) explanation="相邻记录有缺口，无法还原连续变化。";
+            else if (entry.SidebarLabels>=0) explanation=Summary(entry);
             else if (entry.Source!="") explanation=Evidence(entry);
             else if ((entry.Flags&NoLabel)!=0 || entry.Cards.Length>0) explanation=Summary(entry);
             else if ((entry.Flags&OutOfFocus)!=0) explanation="目标窗口未在前台。无法判断玩家操作。";

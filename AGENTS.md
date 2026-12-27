@@ -62,5 +62,5 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 排查浮窗消失时，对照 `event`、`result`、`reason`、`visible`、`overlayOn` 和识别耗时 `ms`。完整候选为 `Full`，部分为 `Partial`，读不全为 `Unreadable`。普通战斗中的 `NoOffer` 不代表报错。`changedMask` 是同轮候选变化的线索，无法证明用户点了重随。出现 `dropped` 表示有记录丢失。停写、轮换或强制退出也可能留下时间缺口。
 
 - **自动接入**　先核对「设置 → 全自动」、暂停状态和目标是否在前台。曾关闭时会留下 `%LOCALAPPDATA%\HexDesk\Automatic.off`。通过界面恢复，勿删除用户偏好或修改安全设置。
-- **选人标签**　查看 `benchLabels`、`choiceLabels`、`draftUpdate`，并检查是否切窗、移动或缩放。浮窗可见不代表每一行标签都能显示。
+- **选人标签**　分别核对备战席 `benchLabels`、左侧已选 `sidebarLabels`、中央候选 `choiceLabels` 和布局更新 `draftUpdate`，并检查是否切窗、移动或缩放。浮窗可见不代表每一行标签都能显示。
 - **本人英雄**　核对 `selfSource`、`skillSlots`、`selfConflict`。技能缺失时检查 `Desktop/out/assets/skills.bin`，缺少模板仍可用头像。遇到冲突让用户在本局手选，勿降低阈值或猜测结果。

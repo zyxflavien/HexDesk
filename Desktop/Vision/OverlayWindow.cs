@@ -26,7 +26,7 @@ namespace HexDesk
         internal HeroComparison Comparison;
         internal bool Docked, Approximate;
         internal ShopHud Shop;
-        internal int DraftHero, BenchSlot=-1;
+        internal int DraftHero, BenchSlot=-1, SidebarSlot=-1;
         internal Hero[] Roster;
         internal int PriorityCount, Columns;
         // Roster order remains the logical order for telemetry. Cells only map
@@ -307,24 +307,56 @@ namespace HexDesk
                 !scene.Obstacles.Any(o=>r.IntersectsWith(Rectangle.FromLTRB(o.Left,o.Top,o.Right,o.Bottom)));
             if(SupportsBench(w,h))
             {
-                // Same pixel grid as the detector. The area directly under the
-                // artwork may contain a name. Leave space for that caption.
+                // Reserve the area below the two middle portraits for the
+                // countdown even when its digits drop out of OCR. Probe compact
+                // lanes within this column only, never on a portrait or title.
                 for(int slot=0;slot<10;slot++)
                 {
                     int id=scene.BenchSlots[slot];
                     if(!scene.Heroes.Contains(id) || !known.ContainsKey(id) || scene.BenchSlots.Count(v=>v==id)!=1) continue;
                     int x=(int)Math.Round((640.5+(slot-4.5)*58.6)*w/1280.0);
-                    int width=(int)Math.Round(w*56/1280.0),height=(int)Math.Round(h*22/720.0);
-                    foreach(int y in new[]{80,82,84,76,88,92})
+                    bool middle=slot==4 || slot==5;
+                    foreach(int y in middle ? new[]{96,95,97,98,99,81,79,77,75} :
+                        new[]{81,83,79,85,77,87,75,89,91,93,95,73,71,69,67,65,63,61})
                     {
-                        // A narrow caption gap can fit a smaller label centred in
-                        // the original lane. Never drift into a neighbouring slot.
-                        int dw=y==82 ? (int)Math.Round(w*50/1280.0) : width;
-                        int dh=y==82 ? (int)Math.Round(h*18/720.0) : height;
-                        var r=new Rectangle(x-dw/2,(int)Math.Round(y*w/1280.0),dw,dh);
+                        // If the header reaches the normal lane, the outer edge
+                        // of each centre slot is still outside the countdown.
+                        bool edge=middle && y<95;
+                        int dw=(int)Math.Round(w*(edge ? 36 : y==81 ? 52 : 46)/1280.0);
+                        int dh=(int)Math.Round(w*(edge ? 16 : y==81 ? 19 : middle ? 13 : 15)/1280.0);
+                        int dx=edge ? (int)Math.Round(w*(slot==4 ? -10 : 10)/1280.0) : 0;
+                        var r=new Rectangle(x+dx-dw/2,(int)Math.Round(y*w/1280.0),dw,dh);
                         if(!clear(r)) continue;
                         result.Add(new Strip{Area=r,Scale=scale,DraftHero=id,BenchSlot=slot,
                             Lines=new[]{Percent(known[id].Win)}});
+                        break;
+                    }
+                }
+            }
+            if(w>=850 && h>=480)
+            {
+                foreach(var a in scene.Sidebar)
+                {
+                    if(a.SidebarSlot<0 || a.SidebarSlot>=5 || !scene.Heroes.Contains(a.Id) ||
+                        !known.ContainsKey(a.Id) || scene.BenchSlots.Contains(a.Id) ||
+                        scene.Choices.Any(c=>c.Id==a.Id) ||
+                        scene.Sidebar.Count(b=>b.Id==a.Id || b.SidebarSlot==a.SidebarSlot)!=1) continue;
+                    int mid=(a.Top+a.Bottom)/2;
+                    int gap=Math.Max(2,(int)Math.Round(5*scale));
+                    // Fixed right alignment in the same title line, bounded
+                    // before the central selection controls. Never use the
+                    // player name or the statistics line as overflow space.
+                    int edge=(int)Math.Round(w*.242);
+                    foreach(int units in new[]{92,74,56})
+                    {
+                        int width=(int)Math.Round(units*scale);
+                        int height=(int)Math.Round(19*scale);
+                        int left=Math.Max(a.Right+gap,Math.Min((int)Math.Round(w*.16),edge-width));
+                        if(left+width>edge) continue;
+                        var area=new Rectangle(left,mid-height/2,width,height);
+                        if(!clear(area)) continue;
+                        result.Add(new Strip{Area=area,Scale=scale,DraftHero=a.Id,SidebarSlot=a.SidebarSlot,
+                            Lines=new[]{(units==92?"胜率 ":"")+Percent(known[a.Id].Win)}});
                         break;
                     }
                 }
@@ -382,11 +414,21 @@ namespace HexDesk
             {
                 if(s.Roster==null)
                 {
-                    bool choice=s.BenchSlot<0;
+                    bool choice=s.BenchSlot<0 && s.SidebarSlot<0;
                     g.FillRectangle(choice?emphasis:panel,r);
                     using(var pen=new Pen(choice?Jade:Color.FromArgb(71,142,147),Math.Max(1,u)){Alignment=PenAlignment.Inset})
                         g.DrawRectangle(pen,r.X,r.Y,r.Width-1,r.Height-1);
-                    DraftText(g,s.Lines[0],r,(choice?16:15.5f)*u,choice?Paper:Jade,true,StringAlignment.Center);
+                    if(s.BenchSlot>=0)
+                    {
+                        // Numeric rates have no descenders. Fit the glyphs to
+                        // the narrow lane without charging full CJK line spacing.
+                        var saved=g.Save();
+                        g.SetClip(r,CombineMode.Intersect);
+                        float px=Math.Min(r.Height*.84f,r.Width/(s.Lines[0].Length>5 ? 4.65f : 3.95f));
+                        Caption(g,s.Lines[0],r.X,r.Y-r.Height*.22f,r.Width,r.Height*1.4f,px,Jade,true,StringAlignment.Center);
+                        g.Restore(saved);
+                    }
+                    else DraftText(g,s.Lines[0],r,(choice?16:15.5f)*u,choice?Paper:Jade,true,StringAlignment.Center);
                     return;
                 }
                 var header=DraftCell(s,-1);
@@ -689,14 +731,16 @@ namespace HexDesk
 
             foreach(var item in next.Where(x=>x.DraftHero>0))
             {
-                var match=before.FirstOrDefault(x=>x.DraftHero==item.DraftHero && x.BenchSlot==item.BenchSlot);
+                var match=before.FirstOrDefault(x=>x.DraftHero==item.DraftHero && x.BenchSlot==item.BenchSlot &&
+                    x.SidebarSlot==item.SidebarSlot);
                 if(match==null || item.Area==match.Area) continue;
                 var r=match.Area;
                 // Small central OCR jitter only. Slot centres are fixed by the
                 // detector. A blocked position must never win over current text.
                 if(item.BenchSlot<0 && (Math.Abs(item.Area.X-r.X)>3*item.Scale ||
                     Math.Abs(item.Area.Y-r.Y)>3*item.Scale)) continue;
-                if(scene.Obstacles.Concat(scene.Choices).Any(o=>r.IntersectsWith(
+                if(item.SidebarSlot>=0 && item.Area.Size!=r.Size) continue;
+                if(scene.Obstacles.Concat(scene.Choices).Concat(scene.Sidebar).Any(o=>r.IntersectsWith(
                     Rectangle.FromLTRB(o.Left,o.Top,o.Right,o.Bottom)))) continue;
                 if(!next.Any(x=>x!=item && x.Area.IntersectsWith(r))) item.Area=r;
             }
@@ -709,7 +753,7 @@ namespace HexDesk
             if(a.Area!=b.Area || a.Scale!=b.Scale || a.Featured!=b.Featured || a.WarningLine!=b.WarningLine ||
                 a.LinkLine!=b.LinkLine || a.Notice!=b.Notice || a.Corners!=b.Corners || a.Badge!=b.Badge ||
                 a.Name!=b.Name || a.Source!=b.Source || a.Hint!=b.Hint || a.Approximate!=b.Approximate ||
-                a.Docked!=b.Docked || a.DraftHero!=b.DraftHero || a.BenchSlot!=b.BenchSlot ||
+                a.Docked!=b.Docked || a.DraftHero!=b.DraftHero || a.BenchSlot!=b.BenchSlot || a.SidebarSlot!=b.SidebarSlot ||
                 a.Comparison?.Short!=b.Comparison?.Short || a.Comparison?.Points!=b.Comparison?.Points ||
                 a.Row?.Id!=b.Row?.Id || a.Row?.Tier!=b.Row?.Tier || !a.Lines.SequenceEqual(b.Lines)) return false;
             var x=a.Shop;var y=b.Shop;

@@ -22,7 +22,7 @@ namespace HexDesk
     internal enum LogLayer { Hidden, Cards, Names, Partial, Check, Draft, Shop }
     internal enum DraftUpdate { Hidden, First, Stable, Changed, Held }
     internal enum DraftCheckState { None, Shown, Stabilized, Held, Hidden, Imported, SizeMismatch, UnsupportedGrid,
-        NoReliableSlot, NoChoiceRow, Rechecking, NoData, Obstructed, Layout, Conflict, Unconfirmed }
+        NoReliableSlot, NoSidebar, NoChoiceRow, Rechecking, NoData, Obstructed, Layout, Conflict, Unconfirmed }
     internal enum LogIdentity { Pending, Portrait, Manual, Skills, Both }
 
     // Only numeric values and closed enums can cross the queue. No captured
@@ -41,9 +41,9 @@ namespace HexDesk
         internal double SkillScore,SkillMargin;
         internal int Hero,Candidate,Round,Width,Height,Layout,Hits,Changed,NextMs;
         internal long ElapsedMs;
-        internal DraftCheckState BenchState,ChoiceState;
+        internal DraftCheckState BenchState,ChoiceState,SidebarState;
         internal DraftUpdate Update;
-        internal int BenchLabels,ChoiceLabels,RosterCount,RecentCount;
+        internal int BenchLabels,ChoiceLabels,SidebarLabels,SidebarCandidates,SidebarHeld,RosterCount,RecentCount;
         internal bool Visible,Approximate,AutoRound,Independent,EnabledOverlay;
         internal int[] Cards,Slots,Heroes,Bench,Choices,Held,Items;
         internal double[] Scores,Margins;
@@ -104,6 +104,10 @@ namespace HexDesk
                 fields["draftUpdate"]=Update.ToString();
                 fields["benchLabels"]=BenchLabels;
                 fields["choiceLabels"]=ChoiceLabels;
+                fields["sidebarLabels"]=SidebarLabels;
+                fields["sidebarCandidates"]=SidebarCandidates;
+                fields["sidebarHeld"]=SidebarHeld;
+                fields["sidebarReason"]=SidebarState.ToString();
                 fields["rosterCount"]=RosterCount;
                 fields["recentCount"]=RecentCount;
                 fields["benchReason"]=BenchState.ToString();
@@ -401,11 +405,15 @@ namespace HexDesk
         }
         private void LogDraft(LogEntry e,Scene scene,Rectangle requested)
         {
+            var side=scene.Sidebar.Where(a=>a.Id>0).Select(a=>a.Id).Distinct().Take(5).ToArray();
+            e.SidebarCandidates=side.Length;
             if(e.Visible && e.Layer==LogLayer.Draft)
             {
                 var strips=overlay.DraftStrips;
                 e.BenchLabels=strips.Count(x=>x.BenchSlot>=0);
-                e.ChoiceLabels=strips.Count(x=>x.BenchSlot<0 && x.DraftHero>0);
+                e.ChoiceLabels=strips.Count(x=>x.BenchSlot<0 && x.SidebarSlot<0 && x.DraftHero>0);
+                e.SidebarLabels=strips.Count(x=>x.SidebarSlot>=0 && x.DraftHero>0);
+                e.SidebarHeld=strips.Count(x=>x.SidebarSlot>=0 && x.DraftHero>0 && !side.Contains(x.DraftHero));
                 var panel=strips.FirstOrDefault(x=>x.Roster!=null);
                 if(panel!=null)
                 {
@@ -413,12 +421,16 @@ namespace HexDesk
                     e.RecentCount=panel.Roster.Count(h=>panel.Recent.Contains(h.Id));
                 }
             }
-            e.BenchState=e.ChoiceState=e.Result==LogReason.Conflict?DraftCheckState.Conflict:
+            e.BenchState=e.ChoiceState=e.SidebarState=e.Result==LogReason.Conflict?DraftCheckState.Conflict:
                 e.Mode==LogMode.Import?DraftCheckState.Imported:!show?DraftCheckState.Hidden:
                 e.Width!=requested.Width || e.Height!=requested.Height?DraftCheckState.SizeMismatch:
                 e.Result==LogReason.Unconfirmed?DraftCheckState.Unconfirmed:!e.Visible?DraftCheckState.Layout:DraftCheckState.None;
             if(scene.RecheckingChoices)e.ChoiceState=DraftCheckState.Rechecking;
             if(e.BenchState!=DraftCheckState.None)return;
+            e.SidebarState=e.SidebarLabels-e.SidebarHeld<side.Length?
+                (side.Any(id=>!Book.Heroes.Any(h=>h.Id==id && h.Count>0 && h.Win>=0 && h.Win<=1))?
+                    DraftCheckState.NoData:e.Width<850 || e.Height<480?DraftCheckState.UnsupportedGrid:DraftCheckState.Obstructed):
+                e.SidebarHeld>0?DraftCheckState.Stabilized:side.Length==0?DraftCheckState.NoSidebar:DraftCheckState.Shown;
             int slots=scene.BenchSlots.Count(id=>id>0);
             e.BenchState=!OverlayLayout.SupportsBench(e.Width,e.Height)?
                 DraftCheckState.UnsupportedGrid:slots==0?DraftCheckState.NoReliableSlot:
@@ -517,7 +529,7 @@ namespace HexDesk
                 {
                     e.Layer=LogLayer.Draft;
                     LogDraft(e,new Scene(),requested);
-                    e.BenchState=e.ChoiceState=DraftCheckState.Held;e.Update=DraftUpdate.Held;
+                    e.BenchState=e.ChoiceState=e.SidebarState=DraftCheckState.Held;e.Update=DraftUpdate.Held;
                 }
             }
             log.Post(ticket,e);

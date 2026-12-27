@@ -16,6 +16,7 @@ namespace HexDesk
     internal sealed class DraftLabel
     {
         internal int Id,Left,Top,Right,Bottom;
+        internal int SidebarSlot=-1;
     }
 
     public sealed class Scene
@@ -99,7 +100,7 @@ namespace HexDesk
         private sealed class Lexicon
         {
             internal readonly Dictionary<string, int> Heroes = new Dictionary<string, int>();
-            internal readonly Dictionary<string, int> Titles = new Dictionary<string, int>();
+            internal readonly Dictionary<string, int> Canonical = new Dictionary<string, int>();
             internal readonly Dictionary<string, int> Cards = new Dictionary<string, int>();
             internal readonly Dictionary<int, string> Names = new Dictionary<int, string>();
 
@@ -121,8 +122,9 @@ namespace HexDesk
                 foreach (var hero in Book.Heroes)
                 {
                     Add(Heroes, hero.Name, hero.Id);
+                    Add(Canonical, hero.Name, hero.Id);
+                    Add(Canonical, hero.Title, hero.Id);
                     Add(Heroes, hero.Title, hero.Id);
-                    Add(Titles, hero.Title, hero.Id);
                     Add(Heroes, hero.Title + hero.Name, hero.Id);
                     Add(Heroes, hero.Name + hero.Title, hero.Id);
                     foreach (var alias in (hero.Alias ?? "").Split(' ', ',', '，', '|', '/', ';', '、'))
@@ -378,7 +380,7 @@ namespace HexDesk
             border = null;
             candidates=Array.Empty<Box>();
             Box[] first=null;
-            var names = boxes.Where(b => b.X > f.Width * .2 && b.X < f.Width * .8 &&
+            var names = boxes.Where(b => b.Left >= f.Width * .222 && b.Right <= f.Width * .81 &&
                 b.Y > f.Height * .2 && b.Y < f.Height * .75 &&
                 b.Token.Length >= 2 && lex.Heroes.ContainsKey(CentralName(b, f, lex)) &&
                 lex.Heroes[CentralName(b, f, lex)] > 0).ToList();
@@ -420,90 +422,40 @@ namespace HexDesk
             return candidate;
         }
 
-        // Only canonical titles are repairable here. Never fuzzy-match a
-        // player name, alias, short prefix, portrait label or role badge.
-        private static int TitleMatch(string key, Lexicon lex)
-        {
-            int id;
-            if (key.Length < 3 || key.Length > 10) return -1;
-            if (lex.Titles.TryGetValue(key, out id)) return id;
-            if (lex.Heroes.ContainsKey(key)) return -1;
-            id = -1;
-            foreach (var t in lex.Titles)
-            {
-                string title = t.Key;
-                if (t.Value <= 0 || title.Length < 4) continue;
-                bool ok = false;
-                if (title.Length == key.Length)
-                {
-                    int diff = 0;
-                    for (int i = 0; i < title.Length; i++) if (title[i] != key[i]) diff++;
-                    ok = diff == 1;
-                }
-                else if (title.Length == key.Length + 1)
-                {
-                    // A missing interior glyph is safer than a truncated edge.
-                    for (int i = 1; i < title.Length - 1; i++)
-                        if (title.Remove(i, 1) == key) { ok = true; break; }
-                }
-                if (!ok) continue;
-                if (id > 0 && id != t.Value) return -1;
-                id = t.Value;
-            }
-            return id;
-        }
 
-        private static bool RecoverRoster(List<Box> boxes, ScanFrame f, Lexicon lex, List<int> heroes)
+        // The title line sits above a second, player-controlled line. Map the
+        // observed title to the five physical rows, never its index among hits.
+        // No alias, repaired title, embedded stat, portrait or previous frame
+        // can establish an inline label.
+        private static DraftLabel[] SidebarRows(List<Box> boxes,ScanFrame frame,Lexicon lex)
         {
-            var left = boxes.Where(b => b.Left > f.Width * .055 && b.Right < f.Width * .27 &&
-                b.Y > f.Height * .12 && b.Y < f.Height * .74).ToList();
-            var stats = left.Where(b => b.Height <= .028 * f.Height && b.Token.Any(char.IsDigit) &&
-                (b.Token.Contains("近") || b.Token.Contains("局") || b.Text.IndexOfAny(new[] { '%', '％', '|', '丨' }) >= 0))
-                .OrderBy(b => b.Y).ToList();
-            var rows = new List<Box>();
-            foreach (var b in stats)
-                if (!rows.Any(r => Math.Abs(b.Y - r.Y) < .035 * f.Height)) rows.Add(b);
-            if (rows.Count < 3 || rows.Count > 5) return false;
-            bool repaired = false;
-            foreach (var r in rows)
+            double w=frame.Width,h=frame.Height;
+            var found=new List<DraftLabel>();
+            var disputed=new HashSet<int>();
+            foreach(var b in boxes)
             {
-                var ids = new HashSet<int>();
-                bool exact = false;
-                foreach (var b in left)
+                if(b.Left<.077*w || b.Left>.128*w || b.Right>.241*w ||
+                    b.Height<.012*h || b.Height>.039*h || b.Token.Length<2) continue;
+                int slot=(int)Math.Round((b.Y/h-.175)/.1115);
+                if(slot<0 || slot>4 || Math.Abs(b.Y/h-(.175+slot*.1115))>.0135) continue;
+                if(b.Token.StartsWith("正在选") || b.Token=="选择中" || b.Token=="待选择")
                 {
-                    float gap = (r.Y - b.Y) / f.Height;
-                    string key;
-                    if (gap > .034 && gap < .075 && b.Left < .13 * f.Width && b.Height >= .016 * f.Height)
-                    {
-                        // Title column above the row. Stop at a punctuation boundary.
-                        key = Key(b.Text.Split('；', ';', '，', ',', '|', '丨')[0]);
-                        if (key.Length < 4 || key.Any(char.IsDigit)) continue;
-                    }
-                    else if (Math.Abs(gap) <= .018 && b.Token.Any(char.IsDigit) &&
-                        b.Right > .185 * f.Width && b.Height < .028 * f.Height)
-                    {
-                        // A split percentage and title, or an entire merged
-                        // stats row. The name must occupy a delimited field.
-                        var runs = b.Text.Normalize(NormalizationForm.FormKC).Split(
-                            '%', '|', '丨', '《', '》', '0','1','2','3','4','5','6','7','8','9');
-                        key = runs.Skip(1).Select(Key).LastOrDefault(k => k.Length >= 3);
-                        if (key == null || key.Contains("局") || key.Contains("近")) continue;
-                        if (!lex.Titles.ContainsKey(key) && b.Text.IndexOfAny(
-                            new[] { '%', '％', '|', '丨', '｜', '《', '》' }) < 0) continue;
-                    }
-                    else continue;
-                    int id = TitleMatch(key, lex);
-                    if (id <= 0) continue;
-                    ids.Add(id);
-                    exact |= lex.Titles.ContainsKey(key);
+                    disputed.Add(slot);
+                    continue;
                 }
-                if (ids.Count == 1 && !heroes.Contains(ids.First()))
-                {
-                    heroes.Add(ids.First());
-                    repaired |= !exact;
-                }
+                int id;
+                if(!lex.Canonical.TryGetValue(b.Token,out id) || id<=0 ||
+                    b.Text.Trim().TrimEnd('.','．').Any(c=>!char.IsLetterOrDigit(c) && !char.IsWhiteSpace(c) && c!='·' && c!='・')) continue;
+                // Disallow a detached piece of a longer name or chat line.
+                if(boxes.Any(x=>x!=b && IsAligned(x,b) &&
+                    ((x.Left>=b.Right && x.Left-b.Right<.55*b.Height) ||
+                     (x.Right<=b.Left && b.Left-x.Right<.55*b.Height)))) continue;
+                found.Add(new DraftLabel{Id=id,SidebarSlot=slot,Left=b.Left,Top=b.Top,Right=b.Right,Bottom=b.Bottom});
             }
-            return repaired;
+            return found.GroupBy(x=>x.SidebarSlot).Where(row=>!disputed.Contains(row.Key) &&
+                row.Select(x=>x.Id).Distinct().Count()==1 &&
+                !found.Any(x=>x.Id==row.First().Id && x.SidebarSlot!=row.Key))
+                .Select(row=>row.OrderByDescending(x=>x.Right-x.Left).First()).OrderBy(x=>x.Top).ToArray();
         }
 
         // Practice reserves the ornament above the title. No image data or
@@ -565,7 +517,17 @@ namespace HexDesk
                 // The portrait detector requires multiple independent selection cues.
                 // Keep its sparse positions separate from OCR-only identifications.
                 var bench=(frame.Bench ?? new List<int>()).Where(id=>Book.Heroes.Any(h=>h.Id==id)).Distinct().Take(10).ToArray();
-                draft |= bench.Length>0;
+                bool skin=boxes.Any(b=>b.X>.29*frame.Width && b.X<.71*frame.Width && b.Y<.31*frame.Height &&
+                    (b.Token=="选择皮肤" || b.Token=="请选择皮肤" || b.Token=="皮肤选择" || b.Token=="选择你的皮肤" ||
+                     b.Token=="更换皮肤" || b.Token=="已锁定"));
+                bool pick=boxes.Any(b=>b.X>.29*frame.Width && b.X<.71*frame.Width && b.Y<.31*frame.Height &&
+                    (b.Token=="选择英雄" || b.Token=="请选择英雄" || b.Token=="选择你的英雄" || b.Token=="请选择你的英雄"));
+                bool mode=boxes.Any(b=>b.X>.73*frame.Width && b.Y>.87*frame.Height && b.Token.EndsWith("大乱斗",StringComparison.Ordinal));
+                bool skills=boxes.Any(b=>b.X>.41*frame.Width && b.X<.59*frame.Width && b.Y>.78*frame.Height &&
+                    (b.Token=="浏览技能" || b.Token=="查看技能" || b.Token=="阅读技能"));
+                var side=draft || bench.Length>0 || skin || mode || skills ? SidebarRows(boxes,frame,lex) : Array.Empty<DraftLabel>();
+                bool team=side.Length>0 && (skin || pick || (mode && skills) || (side.Length>=2 && (mode || skills)));
+                draft |= bench.Length>0 || team;
                 // A lone 道具商店 may be a tooltip outside the shop panel.
                 // Require a second distinct control, not a duplicate OCR box.
                 bool shop = tokens.Overlaps(new[] { "装备商店", "商店", "物品商店" }) ||
@@ -576,18 +538,26 @@ namespace HexDesk
                     return Closed("场景信号冲突，已隐藏提示");
                 if (draft)
                 {
+                    scene.Sidebar=side.Where(x=>!bench.Contains(x.Id) &&
+                        !candidates.Any(c=>lex.Heroes[CentralName(c,frame,lex)]==x.Id)).ToArray();
+                    scene.Heroes.AddRange(scene.Sidebar.Select(x=>x.Id));
                     foreach (var b in boxes)
                     {
+                        // Keep player names, chat, the opposing column and
+                        // stat fragments out of the roster as well.
+                        if(b.Left<.222*frame.Width || b.Right>.81*frame.Width ||
+                            b.Y<.17*frame.Height || b.Y>.76*frame.Height) continue;
                         int id = DraftHero(b, frame.Width, lex);
                         if (id <= 0 && b == border)
                             lex.Heroes.TryGetValue(CentralName(b, frame, lex), out id);
                         if (id > 0 && !scene.Heroes.Contains(id))
                             scene.Heroes.Add(id);
                     }
-                    bool repaired = RecoverRoster(boxes, frame, lex, scene.Heroes);
+                    bool repaired = false;
                     scene.Heroes=bench.Union(scene.Heroes).ToList();
                     scene.DraftContext=true;
                     scene.StrongDraft=OpponentColumn(boxes,frame) || (central && candidates.Length==3) ||
+                        (team && scene.Sidebar.Length>0) ||
                         (tokens.Contains("点击锁定") && tokens.Any(t=>t.Contains("选择") && t.Contains("英雄")));
                     if (scene.Heroes.Count == 0)
                     {
@@ -613,7 +583,7 @@ namespace HexDesk
                             b.Token.Contains("选择") && b.Token.Contains("英雄")) &&
                         boxes.Any(b=>b.X>.3*frame.Width && b.X<.7*frame.Width && b.Y>.5*frame.Height &&
                             b.Y<.85*frame.Height && b.Token=="点击锁定");
-                    scene.CenterNames=boxes.Where(b=>b.X>.2*frame.Width && b.X<.8*frame.Width &&
+                    scene.CenterNames=boxes.Where(b=>b.Left>=.222*frame.Width && b.Right<=.81*frame.Width &&
                         b.Y>.2*frame.Height && b.Y<.75*frame.Height && lex.Heroes.ContainsKey(b.Token) && lex.Heroes[b.Token]>0)
                         .Select(b=>new DraftLabel{Id=lex.Heroes[b.Token],Left=b.Left,Right=b.Right,Top=b.Top,Bottom=b.Bottom}).ToArray();
                     if(candidates.Length==3 && !locked && (central || tokens.Overlaps(new[] {
@@ -635,16 +605,6 @@ namespace HexDesk
                             exact[0].Height>=.025f*frame.Height && Book.Heroes.Any(h=>h.Id==lex.Heroes[exact[0].Token] &&
                                 (Key(h.Name)==exact[0].Token || Key(h.Title)==exact[0].Token)))
                             scene.FocusHero=lex.Heroes[exact[0].Token];
-                    }
-                    // Only exact, positioned sidebar names qualify for temporal smoothing.
-                    // Exclude the portrait strip, the centre, and repaired or merged labels.
-                    if(bench.Length>0 || scene.StrongDraft)
-                    {
-                        scene.Sidebar=boxes.Where(b=>b.Left>=.035*frame.Width && b.Right<=.26*frame.Width &&
-                            b.Y>.13*frame.Height && b.Y<.78*frame.Height && b.Token.Length>=2 &&
-                            lex.Heroes.ContainsKey(b.Token) && lex.Heroes[b.Token]>0)
-                            .Select(b=>new DraftLabel{Id=lex.Heroes[b.Token],Top=b.Top,Bottom=b.Bottom})
-                            .OrderBy(b=>b.Top).ToArray();
                     }
                     scene.Status = "选人 · 识别到 " + scene.Heroes.Count + " 位可见英雄" +
                         (repaired ? " · 称号有近似匹配，请核对" : "");

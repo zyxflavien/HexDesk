@@ -463,8 +463,9 @@ namespace HexDesk
             {
                 var strips=overlay.DraftStrips;
                 int bench=strips.Count(x=>x.BenchSlot>=0);
-                int middle=strips.Count(x=>x.DraftHero>0 && x.BenchSlot<0);
-                Recent(manual,"选人 · 备战席 "+bench+" · 中央 "+middle+" · 名单 "+
+                int side=strips.Count(x=>x.DraftHero>0 && x.SidebarSlot>=0);
+                int middle=strips.Count(x=>x.DraftHero>0 && x.BenchSlot<0 && x.SidebarSlot<0);
+                Recent(manual,"左侧 "+side+" · 备战席 "+bench+" · 中央 "+middle+" · 名单 "+
                     strips.Where(x=>x.Roster!=null).Sum(x=>x.Roster.Length));
             }
             else Recent(manual,reason+"  ·  "+Floating());
@@ -1076,17 +1077,68 @@ namespace HexDesk
             Scan(null,bounds,manual);
         }
         private string lastResult="";
-        // Live selection only. Bench and central hits are always current-frame only.
+        // Bench slots always come from the current frame. No historical slot inference.
         private const int DraftPollMs=180, DraftTtlMs=1450;
         private sealed class SideName
         {
-            internal int Id,Y;
+            internal int Id,Y,Left,Right,Top,Bottom;
+            internal bool Missed;
             internal long Seen;
         }
         private readonly List<SideName> sideNames=new List<SideName>();
         private WindowTarget draftTarget;
         private Rectangle draftBounds;
         private DraftLabel[] lastChoices;
+        private DraftLabel[] lockedRows=Array.Empty<DraftLabel>(),verifiedRows=Array.Empty<DraftLabel>();
+        private int[] lockedBench;
+        private long lockedAt;
+        private long sideDeadline;
+        private void ForgetLocked()
+        {
+            lockedRows=verifiedRows=Array.Empty<DraftLabel>();
+            lockedBench=null;lockedAt=sideDeadline=0;
+        }
+        // Only a missing OCR row may be bridged. A moved or changed row,
+        // new occupant or changed bench always wins over a prior reading.
+        private Scene StableLocked(Scene scene,long now)
+        {
+            int dx=Math.Max(1,scene.DraftWidth/45),dy=Math.Max(1,scene.DraftHeight/36);
+            bool Same(DraftLabel a,DraftLabel b)=>a.Id==b.Id && a.SidebarSlot==b.SidebarSlot && Math.Abs(a.Top-b.Top)<=dy && Math.Abs(a.Left-b.Left)<=dx;
+            bool sameBench=lockedBench!=null && lockedBench.SequenceEqual(scene.BenchSlots);
+            bool nearby=sameBench && now>=lockedAt && now-lockedAt<=900 && !heldDraft;
+            var rows=scene.Sidebar;
+            bool consistent=nearby && rows.All(a=>lockedRows.Any(b=>Same(a,b)));
+            bool marked=scene.LockedDraft || (consistent && scene.BenchSlots.Count(i=>i>0)>=2);
+            if(scene.CenterNames.Length!=0 && !scene.LockedDraft)marked=false;
+            if(!marked || scene.Choosing || rows.Length>5 || scene.Choices.Length!=0 ||
+                rows.Any(a=>rows.Count(b=>a.Id==b.Id || Math.Abs(a.Top-b.Top)<=dy)>1 || scene.BenchSlots.Contains(a.Id)))
+            {
+                ForgetLocked();
+                return scene;
+            }
+            var view=scene;
+            if(consistent && sideDeadline==0 && verifiedRows.Length>0 && rows.Length<lockedRows.Length &&
+                (rows.Length>0 || scene.BenchSlots.Count(i=>i>0)>=2) && overlay.Visible)
+            {
+                var missing=verifiedRows.Where(a=>!scene.Heroes.Contains(a.Id) &&
+                    !scene.Obstacles.Any(o=>o.Left<a.Right && o.Right>a.Left && o.Top<a.Bottom && o.Bottom>a.Top) &&
+                    overlay.DraftStrips.Any(s=>s.SidebarSlot==a.SidebarSlot && s.SidebarSlot>=0 && s.DraftHero==a.Id)).ToArray();
+                if(missing.Length>0)
+                {
+                    view=scene.WithChoices(scene.Choices);
+                    view.FocusHero=scene.FocusHero;
+                    view.Sidebar=rows.Concat(missing).OrderBy(a=>a.Top).ToArray();
+                    view.Heroes.AddRange(missing.Select(a=>a.Id));
+                    sideDeadline=lockedAt+1550;
+                    return view;
+                }
+            }
+            // Never relearn carried rows. Start again with the next actual reading.
+            verifiedRows=nearby && sideDeadline==0 ? rows.Where(a=>lockedRows.Any(b=>Same(a,b))).ToArray()
+                : Array.Empty<DraftLabel>();
+            lockedBench=scene.BenchSlots.ToArray();lockedRows=rows;lockedAt=now;sideDeadline=0;
+            return scene;
+        }
         private int[] choiceSlots;
         private long choicesAt,lastDraftAt;
         private bool heldDraft,verifyReturn;
@@ -1101,11 +1153,12 @@ namespace HexDesk
         }
         private Scene StableDraft(Scene scene,long now)
         {
-            if(scene.LockedDraft)
+            if(scene.LockedDraft || (lockedBench!=null && !scene.Choosing && scene.Choices.Length==0))
             {
                 pendingRow=lastChoices=null;verifyReturn=false;
-                return scene;
+                return StableLocked(scene,now);
             }
+            ForgetLocked();
             if(scene.Choices.Length==3)
             {
                 // Initial detection is immediate. After a real gap, the first
@@ -1145,6 +1198,7 @@ namespace HexDesk
         }
         private void ForgetDraft()
         {
+            ForgetLocked();
             sideNames.Clear();
             draftTarget=null;lastChoices=pendingRow=null;choiceSlots=null;verifyReturn=false;pendingAt=0;
             lastDraftAt=0;heldDraft=false;
@@ -1159,17 +1213,23 @@ namespace HexDesk
                 ForgetDraft();
                 return;
             }
+            if(heldDraft)ForgetLocked();
             draftTarget=window; draftBounds=bounds;lastDraftAt=now;heldDraft=false;
+            if(scene.Choosing && lockedBench!=null)sideNames.Clear();
             if(scene.Sidebar.Length>5 || scene.Sidebar.Length==0 && !scene.BenchSlots.Any(id=>id>0) && !scene.StrongDraft)
             {sideNames.Clear();return;}
             int gap=Math.Max(1,bounds.Height/16);
             sideNames.RemoveAll(x=>now-x.Seen>=1900 || scene.Heroes.Contains(x.Id) ||
+                (lockedBench!=null && (x.Missed || !lockedBench.SequenceEqual(scene.BenchSlots))) ||
+                scene.Obstacles.Any(o=>o.Left<x.Right && o.Right>x.Left && o.Top<x.Bottom && o.Bottom>x.Top) ||
                 scene.Sidebar.Any(y=>Math.Abs(x.Y-(y.Top+y.Bottom)/2)<=gap));
+            foreach(var x in sideNames)x.Missed=true;
             foreach(var name in scene.Sidebar)
             {
                 if(scene.BenchSlots.Contains(name.Id) || scene.FocusHero==name.Id ||
                     scene.Sidebar.Count(y=>y.Id==name.Id || Math.Abs(y.Top-name.Top)<=gap)!=1) continue;
-                sideNames.Add(new SideName{Id=name.Id,Y=(name.Top+name.Bottom)/2,Seen=now});
+                sideNames.Add(new SideName{Id=name.Id,Y=(name.Top+name.Bottom)/2,Seen=now,
+                    Left=name.Left,Right=name.Right,Top=name.Top,Bottom=name.Bottom});
             }
             if(sideNames.Count>5) { sideNames.Clear();return; }
             scene.RecentSidebar=sideNames.Where(x=>!scene.Heroes.Contains(x.Id)).Select(x=>x.Id).ToArray();
@@ -1329,8 +1389,8 @@ namespace HexDesk
                             draftBounds==currentBounds && !heldDraft && captured-lastDraftAt<900 && captured<expires &&
                             outcome==LogReason.Drop)
                         {
-                            pendingRow=null;heldDraft=true;delay=DraftPollMs;
-                            expires=Math.Min(expires,lastDraftAt+1050);
+                            pendingRow=null;heldDraft=true;delay=90;
+                            expires=Math.Min(expires,lastDraftAt+DraftTtlMs);
                         }
                         else delay=OnGap(selected,currentBounds,f,null);
                         faultCount++;
@@ -1469,9 +1529,14 @@ namespace HexDesk
                         continuity.Clear();
                         if(scene.Heroes.Count>0)
                         {
-                            if(automatic)delay=DraftPollMs;
+                            if(automatic)delay=liveDraft && scene.LockedDraft && !scene.BenchSlots.Any(id=>id>0)?110:DraftPollMs;
                             expires=overlay.Visible?now+DraftTtlMs:0;
                             if(scene.Stabilized && overlay.Visible)expires=Math.Min(expires,choicesAt+1800);
+                            if(sideDeadline>0 && overlay.Visible)
+                            {
+                                delay=90;
+                                expires=Math.Min(expires,sideDeadline);
+                            }
                         }
                         else expires=overlay.Visible?now+(automatic?interval+1100:6000):0;
                     }

@@ -215,7 +215,7 @@ namespace HexDesk
                     g.DrawLines(p,new[]{new Point(D(23),D(32)),new Point(D(33),D(27)),new Point(D(41),D(32)),new Point(D(51),D(26))});
                 }
                 Fill(g,Gold,new Rectangle(D(35),D(19),D(5),D(5)));
-                Write(g,"2.0.2",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
+                Write(g,"2.0.3",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
             };
         }
         private void SetUpPreferences()
