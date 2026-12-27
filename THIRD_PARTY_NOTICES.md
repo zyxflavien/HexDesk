@@ -6,8 +6,8 @@ HexDesk is an independent project. Riot Games does not endorse it. Views express
 
 ## 数据和素材
 
-- 英雄、装备元数据和图集可由构建者通过 [Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon) 准备。游戏名称、角色、图标、文字说明及相关素材的权利属于各自权利人。
-- 可选的汇总统计适配器使用 [lolveyra.cn 的公开版本索引](https://lolveyra.cn/data/current.json)。它与 Riot Data Dragon 是不同来源。未经独立核实的汇总统计不代表官方数据。上游可用性、字段和许可可能改变。
+- 英雄、装备和技能的元数据及图集可由构建者通过 [Riot Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon) 准备。游戏名称、角色、图标、文字说明及相关素材的权利属于各自权利人。
+- 首次安装使用的汇总统计适配器支持 [lolveyra.cn 的公开版本索引](https://lolveyra.cn/data/current.json)。默认安装请求固定版本，手动更新时可使用索引。该来源与 Riot Data Dragon 是不同来源。未经独立核实的汇总统计不代表官方数据。上游可用性、字段和许可可能改变。
 - 本仓库没有附带这些数据集、图像或由它们生成的本地图标模板。源代码中的标识符用于匹配输入数据。接口公开可访问并不说明可以重新分发接口返回的内容。
 - 开启下载、导入、生成或再次分发前，请确认有权使用相应内容，并遵守提供方条款。不得将生成的数据包视为 MIT 授权的数据库。
 

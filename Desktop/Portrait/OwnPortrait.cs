@@ -15,12 +15,13 @@ namespace HexDesk
         private static readonly object BuildLock = new object();
         private static readonly Grid Coarse = new Grid(10);
         private static readonly Grid Fine = new Grid(18);
+        private static readonly Grid Inner = new Grid(18,80);
         private static volatile Catalog library;
 
         private sealed class Template
         {
             internal int Id;
-            internal float[] Small, Large;
+            internal float[] Small, Large, ColorDisk, Core, CoreColor, CenterColor;
         }
 
         private sealed class Catalog
@@ -41,7 +42,7 @@ namespace HexDesk
             internal readonly int[] X, Y;
             internal readonly int[][] Offsets = new int[114][];
 
-            internal Grid(int n)
+            internal Grid(int n, int limit=0)
             {
                 N = n;
                 var x = new List<int>();
@@ -51,7 +52,7 @@ namespace HexDesk
                 {
                     int u = 2*i+1-n, v = 2*j+1-n;
                     // Sample the inner disk only, avoiding the frame and level badge.
-                    if (u*u + v*v >= .52*n*n) continue;
+                    if (u*u + v*v >= (limit==0 ? .52*n*n : limit)) continue;
                     x.Add(u);
                     y.Add(v);
                 }
@@ -105,7 +106,12 @@ namespace HexDesk
                         if (copy.Width < 16 || copy.Height < 16) continue;
                         float[] small = Coarse.Describe(copy), large = Fine.Describe(copy);
                         if (small != null && large != null)
-                            ready.Add(new Template { Id = hero.Id, Small = small, Large = large });
+                        {
+                            var disk=ColorReference(copy);
+                            ready.Add(new Template { Id = hero.Id, Small = small, Large = large,
+                                ColorDisk = disk, Core=Inner.Describe(copy),
+                                CoreColor=SubDisk(disk,80), CenterColor=SubDisk(disk,64) });
+                        }
                     }
                 }
                 if (Book.Heroes != source || ready.Count < 2) return null;
@@ -180,10 +186,10 @@ namespace HexDesk
             return sum;
         }
 
-        private static void Search(float[] patch, Template[] items, Hit[] scores, bool refine)
+        private static void Search(float[] patch, Template[] items, Hit[] scores, bool refine, bool inner=false)
         {
 
-            Grid grid = refine ? Fine : Coarse;
+            Grid grid = inner ? Inner : refine ? Fine : Coarse;
             var v = new float[grid.X.Length];
             int moves = refine ? 1 : 3;
             int runs = refine ? Math.Min(Shortlist, scores.Length) : 1;
@@ -195,7 +201,7 @@ namespace HexDesk
                 int cx = seed.X;
                 int cy = seed.Y;
                 if (refine) scores[s].Value = 0;
-                int d0 = refine ? size-7 : 34;
+                int d0 = refine ? size-7 : inner ? 46 : 34;
                 int d1 = refine ? size+7 : 106;
                 for (int d=d0; d<=d1; d+= refine ? 1 : 6)
                 {
@@ -207,6 +213,13 @@ namespace HexDesk
                     int y0 = Math.Max(Math.Max(r, H - (int)(1.6*d)), refine ? cy-4 : 42);
                     int x1 = Math.Min(Math.Min(W-r-1, LeftOffset - (int)(1.45*d)), refine ? cx+4 : W-25);
                     int y1 = Math.Min(H-r-1, refine ? cy+4 : H-21);
+                    if (inner)
+                    {
+                        x0=Math.Max(x0,LeftOffset-(int)(3.8*d));
+                        x1=Math.Min(x1,LeftOffset-(int)(1.9*d));
+                        y0=Math.Max(y0,H-(int)(.92*d));
+                        y1=Math.Min(y1,H-(int)(.46*d));
+                    }
                     for (int y=y0; y<=y1; y+=moves)
                     for (int x=x0; x<=x1; x+=moves)
                     {
@@ -215,7 +228,10 @@ namespace HexDesk
                         int start = refine ? s : 0, end = refine ? s+1 : items.Length;
                         for (int i=start; i<end; i++)
                         {
-                            float value = Dot(v, refine ? items[seed.Index].Large : items[i].Small);
+                            var reference = inner ? items[refine ? seed.Index : i].Core :
+                                refine ? items[seed.Index].Large : items[i].Small;
+                            if(reference==null) continue;
+                            float value = Dot(v, reference);
                             if (value <= scores[i].Value) continue;
                             scores[i].Value = value;
                             scores[i].X = x;
@@ -243,6 +259,167 @@ namespace HexDesk
             return other;
         }
 
+        // A spatially varying neutral highlight can dominate grayscale correlation.
+        // Subtract a fitted brightness plane shared by RGB, preserving channel
+        // differences. Use the same inner disk and filtering for both sources.
+        private static bool CorrectLight(float[] v)
+        {
+            double xx=0, ax=0, ay=0;
+            for (int j=0; j<Fine.X.Length; j++)
+            {
+                int x=Fine.X[j], y=Fine.Y[j];
+                double intensity=(v[3*j]+v[3*j+1]+v[3*j+2])/3.0;
+                xx+=x*x;
+                ax+=x*intensity;
+                ay+=y*intensity;
+            }
+            // The centered disk is symmetric in both axes.
+            for (int j=0; j<Fine.X.Length; j++)
+            {
+                float tilt=(float)((ax*Fine.X[j]+ay*Fine.Y[j])/xx);
+                for(int c=0;c<3;c++) v[3*j+c]-=tilt;
+            }
+            return Normalize(v);
+        }
+
+        private static float[] ColorReference(Bitmap icon)
+        {
+            var v=new float[3*Fine.X.Length];
+            for(int j=0;j<Fine.X.Length;j++)
+            {
+                int x=(int)(icon.Width*(.5+Fine.X[j]/(2.0*Fine.N)));
+                int y=(int)(icon.Height*(.5+Fine.Y[j]/(2.0*Fine.N)));
+                for(int a=-1;a<=1;a++)
+                for(int b=-1;b<=1;b++)
+                {
+                    var c=icon.GetPixel(x+a,y+b);
+                    v[3*j]+=c.B/9f;
+                    v[3*j+1]+=c.G/9f;
+                    v[3*j+2]+=c.R/9f;
+                }
+            }
+            return CorrectLight(v) ? v : null;
+        }
+
+        private static bool ColorProbe(IntPtr data, int width, int height, int stride, Hit h, float[] v, byte[] row)
+        {
+            double scale=height/720.0, diameter=h.Size*scale;
+            double cx=width/2-(int)(LeftOffset*scale)+(h.X+.5)*scale;
+            double cy=height-(int)(H*scale)+(h.Y+.5)*scale;
+            int left=(int)Math.Floor(cx-.4*diameter), right=(int)Math.Ceiling(cx+.4*diameter);
+            if(left<0 || right>width || 4*(right-left)>row.Length) return false;
+            Array.Clear(v,0,v.Length);
+            for(int b=-1;b<=1;b++)
+            {
+                int last=-1;
+                for(int j=0;j<Fine.X.Length;j++)
+                {
+                    int y=(int)Math.Floor(cy+diameter*(Fine.Y[j]/(2.0*Fine.N)+b/48.0));
+                    if(y<0 || y>=height) return false;
+                    if(y!=last)
+                    {
+                        Marshal.Copy(IntPtr.Add(data,y*stride+left*4),row,0,4*(right-left));
+                        last=y;
+                    }
+                    for(int a=-1;a<=1;a++)
+                    {
+                        int x=(int)Math.Floor(cx+diameter*(Fine.X[j]/(2.0*Fine.N)+a/48.0));
+                        if(x<left || x>=right) return false;
+                        int p=4*(x-left);
+                        for(int c=0;c<3;c++) v[3*j+c]+=row[p+c]/9f;
+                    }
+                }
+            }
+            return CorrectLight(v);
+        }
+
+        private static bool ConfirmColor(IntPtr data,int width,int height,int stride,
+            Template[] items,Hit[] scores,out float score,out float margin)
+        {
+            score=margin=0;
+            var v=new float[Fine.X.Length*3];
+            var row=new byte[4*(int)Math.Ceiling(114*height/720.0)];
+            int winner=scores[0].Index;
+            if(!ColorProbe(data,width,height,stride,scores[0],v,row)) return false;
+            float rival=0;
+            for(int i=0;i<items.Length;i++)
+            {
+                if(items[i].ColorDisk==null) return false;
+                float value=Dot(v,items[i].ColorDisk);
+                if(i==winner) score=Math.Min(1,value);
+                else rival=Math.Max(rival,value);
+            }
+            if(score<.75f || score-rival<.02f) return false;
+            for(int i=1;i<Math.Min(Shortlist,scores.Length);i++)
+            {
+                Hit h=scores[i];
+                if(h.Value<=0) break;
+                if(!ColorProbe(data,width,height,stride,h,v,row)) return false;
+                rival=Math.Max(rival,Dot(v,items[h.Index].ColorDisk));
+            }
+            margin=Math.Max(0,score-rival);
+            return margin>=.02f;
+        }
+
+        private static float[] SubDisk(float[] disk,int limit)
+        {
+            if(disk==null) return null;
+            int n=0;
+            for(int j=0;j<Fine.X.Length;j++)
+                if(Fine.X[j]*Fine.X[j]+Fine.Y[j]*Fine.Y[j]<limit) n++;
+            var v=new float[n*3];
+            int k=0;
+            for(int j=0;j<Fine.X.Length;j++)
+                if(Fine.X[j]*Fine.X[j]+Fine.Y[j]*Fine.Y[j]<limit)
+                    for(int c=0;c<3;c++) v[k++]=disk[3*j+c]*1000;
+            return Normalize(v) ? v : null;
+        }
+
+        // A zoomed portrait can put the rim inside the usual sample disk.
+        // Search all heroes again using a tighter disk, independently of
+        // the first shortlist. Require agreement at both color radii.
+        private static int InnerMatch(IntPtr data,int width,int height,int stride,float[] patch,
+            Template[] items, ref float score,ref float margin)
+        {
+            var hits=new Hit[items.Length];
+            for(int i=0;i<items.Length;i++) hits[i].Index=i;
+            Search(patch,items,hits,false,true);
+            Array.Sort(hits,Compare);
+            Search(patch,items,hits,true,true);
+            int count=Math.Min(Shortlist,hits.Length);
+            Array.Sort(hits,0,count,Comparer<Hit>.Create(Compare));
+            var v=new float[3*Fine.X.Length];
+            var row=new byte[4*(int)Math.Ceiling(114*height/720.0)];
+            float first=0,second=0;
+            int winner=-1;
+            for(int i=0;i<count;i++)
+            {
+                Hit h=hits[i];
+                if(h.Value<=0) break;
+                if(!ColorProbe(data,width,height,stride,h,v,row)) return 0;
+                var a=SubDisk(v,80);
+                var b=SubDisk(v,64);
+                if(a==null || b==null) return 0;
+                var item=items[h.Index];
+                float val=Math.Min(Dot(a,item.CoreColor),Dot(b,item.CenterColor));
+                if(val>first){second=first;first=val;winner=i;}
+                else second=Math.Max(second,val);
+            }
+            if(first<.94f || first-second<.075f || winner<0 || hits[winner].Value<MinScore) return 0;
+            var best=hits[winner];
+            if(!ColorProbe(data,width,height,stride,best,v,row)) return 0;
+            var outer=SubDisk(v,80);
+            var center=SubDisk(v,64);
+            for(int j=0;j<items.Length;j++)
+                if(j!=best.Index)
+                    second=Math.Max(second,Math.Max(Dot(outer,items[j].CoreColor),Dot(center,items[j].CenterColor)));
+            first=Math.Min(1,first);
+            if(first-second<.075f) return 0;
+            score=first;
+            margin=first-second;
+            return items[best.Index].Id;
+        }
+
         internal static int Match(IntPtr bgra, int width, int height, int stride, out float score, out float margin)
         {
             score = margin = 0;
@@ -266,8 +443,25 @@ namespace HexDesk
                 var best = scores[0];
                 score = Math.Min(1, best.Value);
                 margin = Math.Max(0, score - RunnerUp(patch, items, best, scores[1].Value));
+                // Require a second feature
+                // to agree on the identity and location even for a strong
+                // grayscale result: low-detail edges can look like faces.
+                float verified=0, gap=0;
+                bool agrees=score>=.82f && margin>=.01f &&
+                    ConfirmColor(bgra,width,height,stride,items,scores,out verified,out gap);
                 if (score >= MinScore && margin >= MinMargin)
+                {
+                    if (agrees) return items[best.Index].Id;
+                    score=Math.Max(0,verified);
+                    margin=gap;
+                }
+                if (agrees && verified>=.90f && gap>=.075f)
+                {
+                    score=verified;
+                    margin=gap;
                     return items[best.Index].Id;
+                }
+                return InnerMatch(bgra,width,height,stride,patch,items,ref score,ref margin);
             }
             catch (Exception)
             {

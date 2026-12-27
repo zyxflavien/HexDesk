@@ -8,9 +8,9 @@ using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("海斗助手")]
 [assembly: AssemblyProduct("海斗助手")]
-[assembly: AssemblyVersion("1.1.7.0")]
-[assembly: AssemblyFileVersion("1.1.7.0")]
-[assembly: AssemblyInformationalVersion("1.1.7")]
+[assembly: AssemblyVersion("2.0.2.0")]
+[assembly: AssemblyFileVersion("2.0.2.0")]
+[assembly: AssemblyInformationalVersion("2.0.2")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName=".NET Framework 4.8")]
 
 namespace HexDesk
@@ -53,7 +53,9 @@ namespace HexDesk
                 using (var desk=new Desk())
                 {
                     string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                    desk.AttachLog(string.IsNullOrEmpty(local)?null:Path.Combine(local,"HexDesk"));
+                    string settings=string.IsNullOrEmpty(local)?null:Path.Combine(local,"HexDesk");
+                    desk.AttachLog(settings);
+                    desk.AttachAutomatic(settings);
                     Application.Run(desk);
                 }
                 return 0;

@@ -20,7 +20,10 @@ namespace HexDesk
         Full, Partial, DealChanged, Draft, Shop, Owned }
     internal enum LogMode { None, Automatic, Manual, Shortcut, Practice, Import }
     internal enum LogLayer { Hidden, Cards, Names, Partial, Check, Draft, Shop }
-    internal enum LogIdentity { Pending, Portrait, Manual }
+    internal enum DraftUpdate { Hidden, First, Stable, Changed, Held }
+    internal enum DraftCheckState { None, Shown, Stabilized, Held, Hidden, Imported, SizeMismatch, UnsupportedGrid,
+        NoReliableSlot, NoChoiceRow, Rechecking, NoData, Obstructed, Layout, Conflict, Unconfirmed }
+    internal enum LogIdentity { Pending, Portrait, Manual, Skills, Both }
 
     // Only numeric values and closed enums can cross the queue. No captured
     // object, window identity, file name, exception or caller-supplied string.
@@ -33,8 +36,14 @@ namespace HexDesk
         internal LogLayer Layer;
         internal LogIdentity Identity;
         internal HudRead Portrait;
+        internal SelfEvidence Source;
+        internal int SkillSlots;
+        internal double SkillScore,SkillMargin;
         internal int Hero,Candidate,Round,Width,Height,Layout,Hits,Changed,NextMs;
         internal long ElapsedMs;
+        internal DraftCheckState BenchState,ChoiceState;
+        internal DraftUpdate Update;
+        internal int BenchLabels,ChoiceLabels,RosterCount,RecentCount;
         internal bool Visible,Approximate,AutoRound,Independent,EnabledOverlay;
         internal int[] Cards,Slots,Heroes,Bench,Choices,Held,Items;
         internal double[] Scores,Margins;
@@ -67,6 +76,14 @@ namespace HexDesk
             if(Portrait!=HudRead.Skipped)
             {
                 fields["hits"]=Hits;
+                fields["selfSource"]=Source.ToString();
+                fields["skillSlots"]=SkillSlots;
+                fields["selfConflict"]=Source==SelfEvidence.Conflict;
+                if(SkillSlots>0)
+                {
+                    fields["skillScore"]=SkillScore;
+                    fields["skillMargin"]=SkillMargin;
+                }
                 if(Candidate>0)fields["candidateHero"]=Candidate;
                 if(Portrait==HudRead.Hit || Score>0)
                 {
@@ -82,6 +99,16 @@ namespace HexDesk
             if(Heroes!=null)fields["heroes"]=Heroes;
             if(Bench!=null)fields["bench"]=Bench;
             if(Choices!=null)fields["choices"]=Choices;
+            if(BenchState!=DraftCheckState.None)
+            {
+                fields["draftUpdate"]=Update.ToString();
+                fields["benchLabels"]=BenchLabels;
+                fields["choiceLabels"]=ChoiceLabels;
+                fields["rosterCount"]=RosterCount;
+                fields["recentCount"]=RecentCount;
+                fields["benchReason"]=BenchState.ToString();
+                fields["choiceReason"]=ChoiceState.ToString();
+            }
             if(Held!=null)fields["held"]=Held;
             if(Items!=null)fields["items"]=Items;
             if(Scores!=null)fields["scores"]=Scores;
@@ -347,7 +374,8 @@ namespace HexDesk
         private LogEntry LogContext(LogEvent kind,LogReason reason)
         {
             return new LogEntry { Event=kind,Reason=reason,Hero=query.Confirmed?query.Hero.Id:0,
-                Identity=!query.Confirmed?LogIdentity.Pending:query.Origin==HeroOrigin.Portrait?LogIdentity.Portrait:LogIdentity.Manual,
+                Identity=!query.Confirmed?LogIdentity.Pending:query.Origin==HeroOrigin.Portrait?LogIdentity.Portrait:
+                    query.Origin==HeroOrigin.Skills?LogIdentity.Skills:query.Origin==HeroOrigin.Both?LogIdentity.Both:LogIdentity.Manual,
                 Round=query.Round,AutoRound=Tracking,EnabledOverlay=show,Visible=overlay.Visible };
         }
         private void Note(LogEvent kind,LogReason reason=LogReason.None)
@@ -371,8 +399,39 @@ namespace HexDesk
                 default:return LogReason.Stop;
             }
         }
+        private void LogDraft(LogEntry e,Scene scene,Rectangle requested)
+        {
+            if(e.Visible && e.Layer==LogLayer.Draft)
+            {
+                var strips=overlay.DraftStrips;
+                e.BenchLabels=strips.Count(x=>x.BenchSlot>=0);
+                e.ChoiceLabels=strips.Count(x=>x.BenchSlot<0 && x.DraftHero>0);
+                var panel=strips.FirstOrDefault(x=>x.Roster!=null);
+                if(panel!=null)
+                {
+                    e.RosterCount=panel.Roster.Length;
+                    e.RecentCount=panel.Roster.Count(h=>panel.Recent.Contains(h.Id));
+                }
+            }
+            e.BenchState=e.ChoiceState=e.Result==LogReason.Conflict?DraftCheckState.Conflict:
+                e.Mode==LogMode.Import?DraftCheckState.Imported:!show?DraftCheckState.Hidden:
+                e.Width!=requested.Width || e.Height!=requested.Height?DraftCheckState.SizeMismatch:
+                e.Result==LogReason.Unconfirmed?DraftCheckState.Unconfirmed:!e.Visible?DraftCheckState.Layout:DraftCheckState.None;
+            if(scene.RecheckingChoices)e.ChoiceState=DraftCheckState.Rechecking;
+            if(e.BenchState!=DraftCheckState.None)return;
+            int slots=scene.BenchSlots.Count(id=>id>0);
+            e.BenchState=!OverlayLayout.SupportsBench(e.Width,e.Height)?
+                DraftCheckState.UnsupportedGrid:slots==0?DraftCheckState.NoReliableSlot:
+                e.BenchLabels==slots?DraftCheckState.Shown:
+                scene.BenchSlots.Any(id=>id>0 && !Book.Heroes.Any(h=>h.Id==id && h.Count>0 && h.Win>=0 && h.Win<=1))?
+                DraftCheckState.NoData:DraftCheckState.Obstructed;
+            e.ChoiceState=scene.RecheckingChoices?DraftCheckState.Rechecking:
+                scene.Stabilized && e.ChoiceLabels==3?DraftCheckState.Stabilized:
+                scene.Choices.Length!=3?DraftCheckState.NoChoiceRow:
+                e.ChoiceLabels==3?DraftCheckState.Shown:DraftCheckState.Layout;
+        }
         private void LogScan(int ticket,LogMode mode,ScanFrame f,Scene result,LogReason outcome,
-            Rectangle requested,long start,int nextDelay)
+            Rectangle requested,long start,int nextDelay,List<Strip> beforeDraft)
         {
             if(ticket==0 || log==null || log.Ticket!=ticket)return;
             long now=clock.ElapsedMilliseconds;
@@ -382,9 +441,12 @@ namespace HexDesk
             if(f!=null && result!=null)
             {
                 e.Width=f.Width;e.Height=f.Height;e.Layout=f.CardLayout;
-                e.Portrait=f.SelfRead;
-                e.Candidate=f.SelfRead==HudRead.Hit && Book.Heroes.Any(h=>h.Id==f.SelfHero)?f.SelfHero:0;
-                e.Hits=e.Candidate!=0 && e.Identity==LogIdentity.Portrait && e.Hero==e.Candidate?3:heroHits;
+                e.Portrait=f.SelfRead;e.Source=f.SelfSource;
+                e.SkillSlots=f.SkillSlots>=0 && f.SkillSlots<=4?f.SkillSlots:0;
+                e.SkillScore=Unit(f.SkillScore);e.SkillMargin=Unit(f.SkillMargin);
+                e.Candidate=f.SelfSource!=SelfEvidence.Conflict && f.SelfSource!=SelfEvidence.None &&
+                    Book.Heroes.Any(h=>h.Id==f.SelfHero)?f.SelfHero:0;
+                e.Hits=e.Candidate!=0 && e.Identity!=LogIdentity.Manual && e.Hero==e.Candidate?3:heroHits;
                 e.Score=Unit(f.SelfScore);e.Margin=Unit(f.SelfMargin);
                 e.Scores=CardFusion.Metrics(f,false)?.Take(4).Select(Unit).ToArray();
                 e.Margins=CardFusion.Metrics(f,true)?.Take(4).Select(Unit).ToArray();
@@ -437,10 +499,27 @@ namespace HexDesk
                         e.Width!=requested.Width || e.Height!=requested.Height?LogReason.Size:
                         e.Result==LogReason.Shop && !query.Confirmed?LogReason.Unconfirmed:
                         e.Cards!=null || e.Result==LogReason.Draft || e.Result==LogReason.Shop?LogReason.Layout:e.Result;
+                if(result.DraftContext || e.Result==LogReason.Draft || (f.Bench.Count>0 && e.Result==LogReason.Conflict))
+                {
+                    LogDraft(e,result,requested);
+                    if(e.Visible && e.Layer==LogLayer.Draft)
+                        e.Update=beforeDraft==null?DraftUpdate.First:
+                            OverlayDelta.Changed(beforeDraft,overlay.DraftStrips.ToList(),new Rectangle(Point.Empty,requested.Size)).Any()?
+                            DraftUpdate.Changed:DraftUpdate.Stable;
+                }
                 e.Held=query.Owned.Take(6).ToArray();
                 e.Items=bought.Take(6).ToArray();
             }
-            else e.Reason=outcome;
+            else
+            {
+                e.Reason=outcome;
+                if(heldDraft && e.Visible && outcome==LogReason.Drop)
+                {
+                    e.Layer=LogLayer.Draft;
+                    LogDraft(e,new Scene(),requested);
+                    e.BenchState=e.ChoiceState=DraftCheckState.Held;e.Update=DraftUpdate.Held;
+                }
+            }
             log.Post(ticket,e);
         }
     }

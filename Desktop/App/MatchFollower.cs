@@ -138,7 +138,7 @@ namespace HexDesk
 
         // Keep a handle to the exact original process. A disappearing HWND,
         // renamed caption or recycled PID cannot serve as proof of termination.
-        private bool OriginalEnded()
+        internal bool OriginalEnded()
         {
             if(original==null) return ended>born;
             uint state=Win.WaitForSingleObject(original,0);

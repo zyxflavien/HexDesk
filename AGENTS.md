@@ -24,19 +24,21 @@ if (Test-Path $vswhere) {
 
 ## 在新副本中安装
 
-仅在用户允许联网且有权使用相应数据时准备固定版。已有可信快照就直接构建。数据来自 `lolveyra.cn` 的统计接口和 Riot Data Dragon，详见 [数据说明](DATA.md) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。不要下载或运行第三方游戏助手。
+仅在用户允许联网且有权使用相应数据时准备固定版。已有可信快照就离线构建。首次联网安装也会尝试在本机生成标准技能模板。数据来自 `lolveyra.cn` 的统计接口和 Riot Data Dragon，详见 [数据说明](DATA.md) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。不要下载或运行第三方游戏助手。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath '.\cache\snapshot.json' -PathType Leaf)) {
     python -I -B tools/refresh.py --baseline
     if ($LASTEXITCODE -ne 0) { throw '数据准备失败，停止安装' }
+    python -I -B tools/prepare_skills.py --fetch
+    if ($LASTEXITCODE -ne 0) { Write-Warning '技能模板未生成，仍可使用头像识别。' }
 }
 & '.\Desktop\build.cmd'
 if ($LASTEXITCODE -ne 0) { throw '构建失败，保留原程序' }
 ```
 
-构建工具自动执行安装检查。客户端运行时离线。只有用户要求更新统计时才按 [DATA.md](DATA.md) 操作。下载失败或数据不一致时保留旧版，不要跳过校验、拼接数据或改写占比。
+构建工具自动执行安装检查。若安装使用已有快照且没有 `cache/skills.bin`，可按[技能模板说明](DATA.md#技能图标)补齐后重建。客户端运行时离线。只有用户要求更新统计时才按 [DATA.md](DATA.md) 操作。下载失败或数据不一致时保留旧版，不要跳过校验、拼接数据或改写占比。
 
 ## 验证并交付
 
@@ -50,11 +52,15 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 ```
 
 - **失败时**　2 检查英雄和卡牌数据，3 检查同目录配置与 README，4 检查 x64 的 `HexCapture.dll` 及其依赖，5 检查 `arsenal` 目录。其他错误查看第一条失败提示。只报告必要且脱敏的信息。
-- **通过后**　给用户实际 EXE 路径和一句操作说明「打开捕获设置，刷新列表，选当前的选人或对局窗口，点绑定并开启自动。进地图后如果另开窗口，请换绑到对局窗口」。安装检查不验证显卡捕获、简体中文 OCR 或实际对局。不要声称实战已验证。
+- **通过后**　给用户实际 EXE 路径和一句操作说明「打开海斗助手，切回英雄联盟就行。默认全自动，无需绑定或按快捷键」。安装检查不验证显卡捕获、简体中文 OCR 或实际对局。不要声称实战已验证。
 - **隐私**　安装无需启动游戏、绑定窗口、抓图或读取战绩。不要上传画面、日志、用户目录、凭据、缓存、生成文件或编译产物。不得注入、读取游戏内存或模拟游戏输入。
 
 ## 在用户本机排查识别问题
 
-实时日志默认关闭。不要为安装或自检开启日志。由用户在「捕获设置」手动开关，跨局和重启后保持设置。仅在获准时读取指定时段，留在本机分析。`%LOCALAPPDATA%\HexDesk\Logs\live.jsonl` 是当前文件，`live.1.jsonl` 到 `live.4.jsonl` 由新到旧。逐行按 UTF-8 解析 JSON，先把用户报告的本地时间换成 UTC，再核对 `utc`。
+实时日志默认关闭。不要为安装或自检开启日志。由用户在「设置」手动开关，跨局和重启后保持设置。仅在获准时读取指定时段，留在本机分析。`%LOCALAPPDATA%\HexDesk\Logs\live.jsonl` 是当前文件，`live.1.jsonl` 到 `live.4.jsonl` 由新到旧。逐行按 UTF-8 解析 JSON，先把用户报告的本地时间换成 UTC，再核对 `utc`。
 
 排查浮窗消失时，对照 `event`、`result`、`reason`、`visible`、`overlayOn` 和识别耗时 `ms`。完整候选为 `Full`，部分为 `Partial`，读不全为 `Unreadable`。普通战斗中的 `NoOffer` 不代表报错。`changedMask` 是同轮候选变化的线索，无法证明用户点了重随。出现 `dropped` 表示有记录丢失。停写、轮换或强制退出也可能留下时间缺口。
+
+- **自动接入**　先核对「设置 → 全自动」、暂停状态和目标是否在前台。曾关闭时会留下 `%LOCALAPPDATA%\HexDesk\Automatic.off`。通过界面恢复，勿删除用户偏好或修改安全设置。
+- **选人标签**　查看 `benchLabels`、`choiceLabels`、`draftUpdate`，并检查是否切窗、移动或缩放。浮窗可见不代表每一行标签都能显示。
+- **本人英雄**　核对 `selfSource`、`skillSlots`、`selfConflict`。技能缺失时检查 `Desktop/out/assets/skills.bin`，缺少模板仍可用头像。遇到冲突让用户在本局手选，勿降低阈值或猜测结果。

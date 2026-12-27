@@ -16,6 +16,8 @@ namespace HexDesk
 
     internal enum HudRead { Skipped, NoMatch, LowScore, LowMargin, Hit, Unavailable }
 
+    internal enum SelfEvidence { None, Portrait, Skills, Both, Conflict }
+
     public sealed class ScanFrame
     {
         public int Width, Height;
@@ -27,7 +29,12 @@ namespace HexDesk
         public List<OcrLine> CardText = new List<OcrLine>();
         public int CardLayout;
         public int SelfHero;
+        // SelfRead, SelfScore and SelfMargin describe the portrait only.
+        // SelfHero is the combined decision, never the ID of either conflicting candidate.
         internal HudRead SelfRead;
+        internal SelfEvidence SelfSource;
+        internal int SkillSlots;
+        internal float SkillScore,SkillMargin;
         internal bool HudChecked;
         internal int[] HeldItems=Array.Empty<int>(),HeldAugments=Array.Empty<int>();
         public float SelfScore, SelfMargin;
@@ -220,7 +227,7 @@ namespace HexDesk
                 }
                 catch (Exception) { frame.IconScores = new Dictionary<int, Dictionary<int, float>>(); }
                 if (mode==Window && hwnd!=IntPtr.Zero && allowSelf!=null && GetTickCount64()<deadline)
-                    MatchSelf(frame,pixels,width,height,stride,allowSelf);
+                    MatchSelf(frame,pixels,width,height,stride,input=>GetTickCount64()<deadline && allowSelf(input));
                 if (mode==Window && hwnd!=IntPtr.Zero && allowInventory!=null && GetTickCount64()<deadline)
                     MatchInventory(frame,pixels,width,height,stride,input=>GetTickCount64()<deadline && allowInventory(input));
             };
@@ -235,30 +242,53 @@ namespace HexDesk
         internal static void MatchSelf(ScanFrame frame,IntPtr pixels,int width,int height,int stride,Func<ScanFrame,bool> allowSelf)
         {
             frame.SelfRead=HudRead.Skipped;
-            frame.SelfHero=0;
-            frame.SelfScore=frame.SelfMargin=0;
+            frame.SelfHero=frame.SkillSlots=0;
+            frame.SelfSource=SelfEvidence.None;
+            frame.SelfScore=frame.SelfMargin=frame.SkillScore=frame.SkillMargin=0;
             if (allowSelf==null || pixels==IntPtr.Zero || width<800 || height<480 || width>10000 ||
                 height>10000 || stride<4*width || (long)height*stride>int.MaxValue ||
                 frame.Width!=width || frame.Height!=height || frame.Bench.Count!=0 ||
                 !String.IsNullOrEmpty(frame.Error)) return;
             try
             {
-                if (!allowSelf(frame)) return;
-                float score,margin;
-                int id=OwnPortrait.Match(pixels,width,height,stride,out score,out margin);
-                // Keep bounded numeric evidence for rejected matches as well.
-                if(score>=0 && score<=1) frame.SelfScore=score;
-                if(margin>=0 && margin<=1) frame.SelfMargin=margin;
-                if (id<=0 || !(score>=.87f && score<=1 && margin>=.055f && margin<=1))
+                if(!allowSelf(frame))return;
+                int portrait=0,skill=0,slots=0;
+                float score=0,margin=0,skillScore=0,skillMargin=0;
+                HudRead read;
+                try
                 {
-                    frame.SelfRead=score>0 && score<.87f ? HudRead.LowScore :
-                        score>=.87f && score<=1 && margin>=0 && margin<.055f ? HudRead.LowMargin : HudRead.NoMatch;
+                    int id=OwnPortrait.Match(pixels,width,height,stride,out score,out margin);
+                    if(id>0 && score>=.87f && score<=1 && margin>=.055f && margin<=1 && Book.Heroes.Exists(h=>h.Id==id))
+                        portrait=id;
+                    read=portrait!=0?HudRead.Hit:score>0 && score<.87f?HudRead.LowScore:
+                        score>=.87f && score<=1 && margin>=0 && margin<.055f?HudRead.LowMargin:HudRead.NoMatch;
+                }
+                catch(Exception){read=HudRead.Unavailable;score=margin=0;}
+                if(!allowSelf(frame))return;
+                try
+                {
+                    int id=SkillEvidence.Match(pixels,width,height,stride,out slots,out skillScore,out skillMargin);
+                    if(slots<0 || slots>4 || !(skillScore>=0 && skillScore<=1 && skillMargin>=0 && skillMargin<=1))
+                    {slots=0;skillScore=skillMargin=0;}
+                    if(id>0 && slots>=3 && skillScore>0 && skillMargin>0 && Book.Heroes.Exists(h=>h.Id==id))
+                        skill=id;
+                }
+                catch(Exception){slots=0;skillScore=skillMargin=0;}
+                if(!allowSelf(frame))return;
+                frame.SelfRead=read;
+                if(score>=0 && score<=1)frame.SelfScore=score;
+                if(margin>=0 && margin<=1)frame.SelfMargin=margin;
+                frame.SkillSlots=slots;frame.SkillScore=skillScore;frame.SkillMargin=skillMargin;
+                if(portrait>0 && skill>0 && portrait!=skill)
+                {
+                    frame.SelfSource=SelfEvidence.Conflict;
                     return;
                 }
-                frame.SelfRead=HudRead.Hit;
-                frame.SelfHero=id;
+                frame.SelfHero=portrait>0?portrait:skill;
+                frame.SelfSource=portrait>0?(skill>0?SelfEvidence.Both:SelfEvidence.Portrait):
+                    skill>0?SelfEvidence.Skills:SelfEvidence.None;
             }
-            catch (Exception) { frame.SelfHero=0;frame.SelfRead=HudRead.Unavailable; }
+            catch(Exception){frame.SelfRead=HudRead.Unavailable;}
         }
 
         // The native callback has already delivered the text and owns the frame.

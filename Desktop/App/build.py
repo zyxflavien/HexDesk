@@ -1,5 +1,8 @@
 """Build the portable Windows client from local sources and data."""
+import hashlib
 import os
+import stat
+import tempfile
 from pathlib import Path
 import runpy
 import shutil
@@ -11,6 +14,43 @@ ROOT = DESKTOP.parent
 OUT = DESKTOP / "out"
 EXE = "海斗助手.exe"
 MODULES = ("App", "Capture", "Data", "Review", "Vision", "Arsenal", "Tools", "Portrait")
+
+
+SKILL_SHA256 = "5C7AD4CD055B0FFC9C3CF83032DE7E10803DF33CD7687C199B158E8558AE46A4"
+SKILL_SIZE = 12 + 692 * (5 + 32 * 32 * 3)
+
+
+def install_skills():
+    """Only publish the pinned skill icons. An offline rebuild must not reuse stale output."""
+    source = ROOT / "cache/skills.bin"
+    target = OUT / "assets/skills.bin"
+    for folder in (OUT, target.parent):
+        if folder.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise SystemExit("请在普通本地文件夹中构建，输出目录不能是链接。")
+
+    data = b""
+    try:
+        info = source.lstat()
+        unsafe = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_OFFLINE
+        if stat.S_ISREG(info.st_mode) and not info.st_file_attributes & unsafe and info.st_size == SKILL_SIZE:
+            with source.open("rb") as stream:
+                data = stream.read(SKILL_SIZE + 1)
+    except OSError:
+        pass
+    if hashlib.sha256(data).hexdigest().upper() != SKILL_SHA256:
+        target.unlink(missing_ok=True)
+        print("未找到可用的技能模板，仍可使用头像识别和手选英雄。")
+        return
+
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(data)
+        pending.replace(target)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def build_capture(output, work):
@@ -45,7 +85,7 @@ def build_client(output):
 
 def main():
     if not (ROOT / "cache/snapshot.json").is_file():
-        raise SystemExit("Missing cache/snapshot.json. See Desktop/README.md for the local data requirements.")
+        raise SystemExit("Missing cache/snapshot.json. See DATA.md in the project root.")
     if not os.environ.get("VSINSTALLDIR") or not os.environ.get("VCToolsInstallDir"):
         raise SystemExit("Run Desktop/build.cmd with Visual Studio C++ Build Tools installed.")
     subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/prepare_gear.py"], cwd=ROOT, check=True)
@@ -55,6 +95,7 @@ def main():
     os.environ["TEMP"] = os.environ["TMP"] = str(work)
     runpy.run_path(str(DESKTOP / "Data/prepare.py"))["main"](OUT / "assets")
     runpy.run_path(str(DESKTOP / "Arsenal/prepare.py"))["build"](OUT / "arsenal")
+    install_skills()
     build_capture(OUT, work)
     build_client(OUT)
     result = subprocess.run([OUT / EXE, "--check-install"], cwd=work, timeout=60)

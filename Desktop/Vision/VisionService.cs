@@ -26,6 +26,19 @@ namespace HexDesk
         internal int DraftWidth,DraftHeight;
         internal DraftLabel[] Choices = Array.Empty<DraftLabel>();
         internal int FocusHero;
+        internal bool DraftContext,StrongDraft,Choosing,LockedDraft,Stabilized,PickButtonAndHeader,RecheckingChoices;
+        internal DraftLabel[] CenterNames=Array.Empty<DraftLabel>();
+        internal Scene WithChoices(DraftLabel[] rows)
+        {
+            var copy=(Scene)MemberwiseClone();
+            copy.Heroes=Heroes.Union(rows.Select(x=>x.Id)).ToList();
+            copy.Choices=rows;
+            copy.FocusHero=0;
+            return copy;
+        }
+        internal DraftLabel[] Sidebar=Array.Empty<DraftLabel>();
+        // Presentation only. Never feed an earlier name to the identity or review panels.
+        internal int[] RecentSidebar=Array.Empty<int>();
         internal DraftLabel[] Obstacles = Array.Empty<DraftLabel>();
         public List<int> Owned = new List<int>();
         public bool Shop;
@@ -573,7 +586,14 @@ namespace HexDesk
                     }
                     bool repaired = RecoverRoster(boxes, frame, lex, scene.Heroes);
                     scene.Heroes=bench.Union(scene.Heroes).ToList();
-                    if (scene.Heroes.Count == 0) return Closed("选人画面未确认英雄");
+                    scene.DraftContext=true;
+                    scene.StrongDraft=OpponentColumn(boxes,frame) || (central && candidates.Length==3) ||
+                        (tokens.Contains("点击锁定") && tokens.Any(t=>t.Contains("选择") && t.Contains("英雄")));
+                    if (scene.Heroes.Count == 0)
+                    {
+                        scene.Status="选人画面未确认英雄";
+                        return scene;
+                    }
                     scene.DraftWidth=frame.Width;
                     scene.DraftHeight=frame.Height;
                     for(int i=0;i<10;i++)
@@ -583,7 +603,21 @@ namespace HexDesk
                     }
                     // Store only validated coordinates and catalogue IDs, never the OCR strings.
                     scene.Obstacles=boxes.Select(b=>new DraftLabel{Left=b.Left,Top=b.Top,Right=b.Right,Bottom=b.Bottom}).ToArray();
-                    if(candidates.Length==3)
+                    bool locked=tokens.Overlaps(new[]{"选择皮肤","请选择皮肤","皮肤选择","选择你的皮肤","已锁定","更换皮肤","调整符文"});
+                    scene.LockedDraft=locked;
+                    scene.Choosing=!locked && boxes.Any(b=>b.X>.3*frame.Width && b.X<.7*frame.Width &&
+                        ((b.Y<.31*frame.Height && b.Token.Contains("选择") && b.Token.Contains("英雄")) ||
+                         (b.Y>.5*frame.Height && b.Y<.85*frame.Height && b.Token=="点击锁定")));
+                    scene.PickButtonAndHeader=scene.Choosing &&
+                        boxes.Any(b=>b.X>.3*frame.Width && b.X<.7*frame.Width && b.Y<.31*frame.Height &&
+                            b.Token.Contains("选择") && b.Token.Contains("英雄")) &&
+                        boxes.Any(b=>b.X>.3*frame.Width && b.X<.7*frame.Width && b.Y>.5*frame.Height &&
+                            b.Y<.85*frame.Height && b.Token=="点击锁定");
+                    scene.CenterNames=boxes.Where(b=>b.X>.2*frame.Width && b.X<.8*frame.Width &&
+                        b.Y>.2*frame.Height && b.Y<.75*frame.Height && lex.Heroes.ContainsKey(b.Token) && lex.Heroes[b.Token]>0)
+                        .Select(b=>new DraftLabel{Id=lex.Heroes[b.Token],Left=b.Left,Right=b.Right,Top=b.Top,Bottom=b.Bottom}).ToArray();
+                    if(candidates.Length==3 && !locked && (central || tokens.Overlaps(new[] {
+                        "选择英雄","请选择英雄","请选择你的英雄","选择你的英雄","锁定英雄","点击锁定","待选英雄"})))
                     {
                         scene.Choices=candidates.Select(b=>new DraftLabel {
                             Id=lex.Heroes[CentralName(b,frame,lex)],Left=b.Left,Top=b.Top,Right=b.Right,Bottom=b.Bottom
@@ -601,6 +635,16 @@ namespace HexDesk
                             exact[0].Height>=.025f*frame.Height && Book.Heroes.Any(h=>h.Id==lex.Heroes[exact[0].Token] &&
                                 (Key(h.Name)==exact[0].Token || Key(h.Title)==exact[0].Token)))
                             scene.FocusHero=lex.Heroes[exact[0].Token];
+                    }
+                    // Only exact, positioned sidebar names qualify for temporal smoothing.
+                    // Exclude the portrait strip, the centre, and repaired or merged labels.
+                    if(bench.Length>0 || scene.StrongDraft)
+                    {
+                        scene.Sidebar=boxes.Where(b=>b.Left>=.035*frame.Width && b.Right<=.26*frame.Width &&
+                            b.Y>.13*frame.Height && b.Y<.78*frame.Height && b.Token.Length>=2 &&
+                            lex.Heroes.ContainsKey(b.Token) && lex.Heroes[b.Token]>0)
+                            .Select(b=>new DraftLabel{Id=lex.Heroes[b.Token],Top=b.Top,Bottom=b.Bottom})
+                            .OrderBy(b=>b.Top).ToArray();
                     }
                     scene.Status = "选人 · 识别到 " + scene.Heroes.Count + " 位可见英雄" +
                         (repaired ? " · 称号有近似匹配，请核对" : "");

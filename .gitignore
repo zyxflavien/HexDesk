@@ -16,6 +16,9 @@ __pycache__/
 *.jsonl.*
 **/Logs/
 RealtimeLog.enabled
+Automatic.off
+**/publish-cli/
+**/preview/
 *.tsv
 *.csv
 *.pfx

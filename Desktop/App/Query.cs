@@ -7,14 +7,15 @@ using static HexDesk.Ink;
 
 namespace HexDesk
 {
-    internal enum HeroOrigin { Browse, Manual, Portrait }
+    internal enum HeroOrigin { Browse, Manual, Portrait, Skills, Both }
 
     internal sealed partial class QueryPane : UserControl
     {
         internal Hero Hero { get; private set; }
         internal HeroOrigin Origin { get; private set; }
         internal bool Confirmed => Origin!=HeroOrigin.Browse;
-        internal string Identity => Confirmed ? Hero.Name+(Origin==HeroOrigin.Manual?" · 手选":" · 头像") :
+        internal string SourceName => Origin==HeroOrigin.Manual?"手选":Origin==HeroOrigin.Skills?"技能":Origin==HeroOrigin.Both?"头像+技能":"头像";
+        internal string Identity => preview?"资料 · "+Hero.Name:Confirmed ? Hero.Name+" · "+SourceName :
             "离线查询 · "+Hero.Name;
         internal int Round { get; private set; }
         internal int[] Owned { get { return owned.ToArray(); } }
@@ -33,6 +34,8 @@ namespace HexDesk
         private readonly Label currentPair,nextPair;
         private readonly Button planButton;
         private bool correcting;
+        private readonly Canvas confirmGuide;
+        internal bool PickingHero => correcting && !Confirmed && !preview;
         private List<Hero> heroes;
         private List<Stat> stats,filtered;
         private List<Combo> pairs;
@@ -47,8 +50,11 @@ namespace HexDesk
         private readonly ToolTip help = new ToolTip { AutoPopDelay=15000 };
         private bool bestWin;
 
-        internal QueryPane()
+        private readonly bool preview;
+        internal QueryPane():this(false) {}
+        internal QueryPane(bool preview)
         {
+            this.preview=preview;
             AutoScaleMode=AutoScaleMode.None;
             BackColor=Night;
             DoubleBuffered=true;
@@ -57,7 +63,7 @@ namespace HexDesk
             heroSort=Btn(sidebar,"热度 ↓",()=> { bestWin=!bestWin; FilterHeroes(); });
             find=Search(sidebar,"英雄、称号或别名");
             find.TextChanged+=(s,e)=>FilterHeroes();
-            find.KeyDown+=(s,e)=> { if (e.KeyCode==Keys.Enter && heroes.Count>0) { e.SuppressKeyPress=true; SelectHero(heroes[0].Id); } };
+            find.KeyDown+=(s,e)=> { if (e.KeyCode==Keys.Enter && heroes.Count>0) { e.SuppressKeyPress=true; if(!PickingHero || !string.IsNullOrWhiteSpace(find.Text))SelectHero(heroes[0].Id); } };
             heroRows=Add(sidebar,new Rows(58) { Draw=DrawHero, Tip=i=>heroes[i].Name+"  ·  "+heroes[i].Title+"\n胜率 "+Rate(heroes[i].Win)+"    "+Sample(heroes[i].Count), Choose=(i,x)=>SelectHero(heroes[i].Id), EmptyText="试试英雄称号或别名",AccessibleName="英雄列表" });
             profile=Add(this,new Canvas());
             profile.Paint+=(s,e)=>DrawProfile(e.Graphics);
@@ -76,6 +82,7 @@ namespace HexDesk
             deck.MouseMove+=(s,e)=> {
                 int i=e.X*4/Math.Max(1,deck.Width);
                 string msg=i<cards.Count ? NameOf(cards[i])+"  ·  右上角 × 移除，下方确认已选\n"+Info(stats.Find(x=>x.Id==cards[i])) : "从下方列表加入候选，最多四张";
+                if(preview)msg=msg.Replace("确认已选","加入试配");
                 if (help.GetToolTip(deck)!=msg) help.SetToolTip(deck,msg);
             };
             history=Add(this,new Canvas());
@@ -86,11 +93,11 @@ namespace HexDesk
             };
             history.MouseMove+=(s,e)=>{
                 int i=HeldAt(e.X,e.Y);
-                var tip=i<0?"已选仅记录本局。点击名称撤销。":(recognized.Contains(owned[i])?"画面已选标记":"手动确认")+"  ·  "+NameOf(owned[i])+"  ·  点击撤销";
+                var tip=i<0?(preview?"试配不会影响本局，点击撤销。":"已选仅记录本局。点击名称撤销。"):(recognized.Contains(owned[i])?"画面已选标记":"手动确认")+"  ·  "+NameOf(owned[i])+"  ·  点击撤销";
                 if (help.GetToolTip(history)!=tip) help.SetToolTip(history,tip);
             };
-            clear=Btn(history,"清空本局",ResetMatch);
-            help.SetToolTip(clear,"重置本人、轮次、候选、已选、已购与情境。不会关闭监测或删除复盘记录。");
+            clear=Btn(history,preview?"清空试配":"清空本局",ResetMatch);
+            help.SetToolTip(clear,preview?"清空资料试配，不会影响本局。":"重置本人、轮次、候选、已选、已购与情境。不会关闭监测或删除复盘记录。");
             linkBar=Add(this,new Canvas {BackColor=Ink.Panel});
             currentPair=Caption(linkBar,"",Gold,14,true);
             nextPair=Caption(linkBar,"",Mint,14,true);
@@ -117,6 +124,13 @@ namespace HexDesk
             order=Btn(toolbar,"推荐顺序",()=> { sort=(sort+1)%4; FilterRows(); });
             caption=Caption(toolbar,"",Soft,13);
             rows=Add(this,new Rows(60) { Draw=DrawRow, Choose=ClickRow, Tip=Detail,AccessibleName="统计结果" });
+            confirmGuide=Add(this,new Canvas {Visible=false});
+            confirmGuide.Paint+=(sender,e)=>{
+                var g=e.Graphics;int y=confirmGuide.Height/2-D(78),w=confirmGuide.Width-D(80);
+                Write(g,"手选本局英雄",new Rectangle(D(40),y,w,D(44)),Ink.Text,25,true);
+                Write(g,"在左侧输入名字或称号，点选你正在用的英雄。",new Rectangle(D(40),y+D(56),w,D(32)),Mint,16,true);
+                Write(g,"已记 "+owned.Count+" 张海克斯。选好后会保留本局轮次、已选和已购。",new Rectangle(D(40),y+D(96),w,D(32)),Soft,15);
+            };
             FilterHeroes();
             Hero=heroes[0];
             ResetMatch();
@@ -140,8 +154,20 @@ namespace HexDesk
             return box;
         }
         internal void FocusSearch() { query.Focus(); query.SelectAll(); }
-        internal void FocusHero() { correcting=true; find.Focus(); find.SelectAll(); }
-        internal void EndCorrection() { correcting=false; }
+        private void UpdatePicker()
+        {
+            confirmGuide.Visible=PickingHero;
+            foreach(var c in new Control[]{profile,deck,history,linkBar,toolbar,rows})c.Visible=!PickingHero;
+            heroRows.Invalidate();
+        }
+        internal void FocusHero()
+        {
+            correcting=true;
+            UpdatePicker();
+            if(PickingHero)find.Clear();
+            find.Focus();find.SelectAll();
+        }
+        internal void EndCorrection() { if(correcting){correcting=false;UpdatePicker();} }
         internal void ShowLinks(ComboRow[] combos,GearPlan plan)
         {
             var ready=combos.FirstOrDefault(c=>c.Complete && owned.Contains(c.A) && owned.Contains(c.B));
@@ -174,6 +200,7 @@ namespace HexDesk
             Put(sidebar,0,0,side,h);
             Put(heroTitle,14,6,side-96,34); Put(heroSort,side-84,5,74,34);
             Put(find.Parent,12,46,side-24,34); Put(heroRows,0,90,side,h-90);
+            Put(confirmGuide,x,0,main,h);
             Put(profile,x,0,main,72);
             for(int i=0;i<5;i++) Put(rounds[i],main-270+52*i,18,51,36);
             Put(deck,x,82,main,106);
@@ -203,15 +230,23 @@ namespace HexDesk
             heroSort.Text=bestWin?"胜率 ↓":"热度 ↓";
             heroRows.RefreshRows(heroes.Count);
         }
+        internal void BrowseHero(int id)
+        {
+            if(!preview || !Book.Heroes.Any(h=>h.Id==id))return;
+            find.Text="";query.Text="";
+            SelectHero(id);
+        }
         internal void SelectHero(int id)
         {
             bool reset=!correcting && id!=Hero.Id && Book.Heroes.Any(h=>h.Id==id);
-            correcting=false;
-            SetHero(id,HeroOrigin.Manual,reset);
+            EndCorrection();
+            SetHero(id,preview?HeroOrigin.Browse:HeroOrigin.Manual,reset);
         }
-        internal void AcceptPortrait(int id)
+        internal void AcceptPortrait(int id) { AcceptDetected(id,HeroOrigin.Portrait); }
+        internal void AcceptDetected(int id,HeroOrigin source)
         {
-            if (!Confirmed) SetHero(id,HeroOrigin.Portrait);
+            if (!Confirmed && (source==HeroOrigin.Portrait || source==HeroOrigin.Skills || source==HeroOrigin.Both))
+            {EndCorrection();SetHero(id,source);}
         }
         internal void RestoreHero(int id) { SetHero(id,HeroOrigin.Manual); }
         internal void ForgetHero()
@@ -244,7 +279,7 @@ namespace HexDesk
         internal void ResetMatch(bool clearHero)
         {
             if (clearHero) Origin=HeroOrigin.Browse;
-            correcting=false;dismissed.Clear();recognized.Clear();
+            EndCorrection();dismissed.Clear();recognized.Clear();
             cards.Clear(); owned.Clear(); Round=0; rarity=0; sort=0;
             MatchReset?.Invoke();
             Reload();
@@ -285,7 +320,7 @@ namespace HexDesk
             if (i>=cards.Count) { SetCategory(0);FocusSearch();return; }
             if (y>=D(75)) ToggleOwned(cards[i]);
             else if (local>=width-D(29) && y<D(32)) {cards.RemoveAt(i);Redraw(false);}
-            else Notice?.Invoke("已加入对比。游戏内确定后，请点下方「确认已选」。");
+            else Notice?.Invoke(preview?"已加入对比。点「加入试配」查看组合。":"已加入对比。游戏内确定后，请点下方「确认已选」。");
         }
         private int HeldAt(int x,int y)
         {
@@ -363,6 +398,7 @@ namespace HexDesk
                 caption.Text=key=="罪恶快感"?"两张不同的卡    ·    参与击杀 / 飞弹，请核对后点右侧确认":
                     alias?"别名匹配「命运之武器」    ·    回车切换对比，点右侧确认已选":
                     filtered.Count+" 张   ·   点行对比，右侧确认已选    |    胜率 / 选取率 / 样本    ·    少于 1,000 场请谨慎";
+                if(preview)caption.Text=caption.Text.Replace("确认已选","加入试配");
                 rows.RefreshRows(filtered.Count);
             }
             else if(category==1)
@@ -418,7 +454,7 @@ namespace HexDesk
         private void DrawHero(Graphics g,int i,Rectangle r,bool hover)
         {
             var h=heroes[i];
-            bool current=h.Id==Hero.Id;
+            bool current=!PickingHero && h.Id==Hero.Id;
             if (current || hover) Fill(g,current?Selected:Hot,r);
             if (current) Fill(g,Mint,new Rectangle(0,r.Y,D(3),r.Height));
             Avatar(g,h.Id,new Rectangle(D(12),r.Y+D(10),D(38),D(38)));
@@ -471,13 +507,13 @@ namespace HexDesk
                 }
                 else Write(g,"本轮暂无记录",new Rectangle(x+D(10),D(31),width-D(12),D(39)),Soft,13);
                 Fill(g,Selected,new Rectangle(x,D(75),width,D(31)));
-                TextRenderer.DrawText(g,"确认已选  ＋",Face(13,true),new Rectangle(x,D(75),width,D(31)),Mint,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(g,preview?"加入试配  ＋":"确认已选  ＋",Face(13,true),new Rectangle(x,D(75),width,D(31)),Mint,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
             }
         }
         private int ChipWidth()=>Math.Max(1,(history.Width-D(170))/Math.Max(4,owned.Count));
         private void DrawOwned(Graphics g)
         {
-            Write(g,"已选 "+owned.Count,new Rectangle(D(14),0,D(60),history.Height),Gold,14,true);
+            Write(g,(preview?"试配 ":"已选 ")+owned.Count,new Rectangle(D(14),0,D(60),history.Height),Gold,14,true);
             if (owned.Count==0) Write(g,"记录已选后，查看组合与出装提示",new Rectangle(D(78),0,history.Width-D(170),history.Height),Soft,13);
             int w=ChipWidth();
             for(int i=0;i<owned.Count;i++)
@@ -499,7 +535,7 @@ namespace HexDesk
                 title=NameOf(a.Id)+"    "+a.Tier; desc=a.Hint; tone=Rarity(names[a.Id].Rarity);
                 if(Book.Variant(a.Id)!="") desc=Book.Variant(a.Id)+"   ·   "+desc;
                 win=a.Win; pick=a.Pick; count=a.Count;
-                action=owned.Contains(a.Id)?"撤销已选":"确认已选";
+                action=preview?(owned.Contains(a.Id)?"撤销试配":"加入试配"):owned.Contains(a.Id)?"撤销已选":"确认已选";
                 if (cards.Contains(a.Id)) { Fill(g,Selected,r); title="✓  "+title; }
                 else if (hover) Fill(g,Hot,r);
             }

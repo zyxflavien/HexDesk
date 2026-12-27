@@ -31,6 +31,13 @@ echo [2/3] 正在联网下载并校验固定版本的资料，首次准备可能
 "%PY%" -I -B tools\refresh.py --baseline >nul 2>&1
 if not "%ERRORLEVEL%"=="0" goto downloadfailed
 if not exist "cache\snapshot.json" goto downloadfailed
+echo 正在准备可选的英雄技能图标…
+if not exist "tools\prepare_skills.py" goto noskills
+"%PY%" -I -B tools\prepare_skills.py --fetch >nul 2>&1
+if not "%ERRORLEVEL%"=="0" goto noskills
+goto make
+:noskills
+echo 技能图标未能准备好，继续安装。头像识别和手选英雄仍可使用。
 goto make
 :cached
 echo [2/3] 已找到本地资料，本次不下载。
@@ -42,6 +49,11 @@ if not exist "Desktop\out\海斗助手.exe" goto buildfailed
 echo.
 echo 安装成功！打开 Desktop\out 文件夹，双击「海斗助手.exe」即可使用。
 echo 下次直接打开程序就行。请保留整个 out 文件夹。
+if exist "Desktop\out\assets\skills.bin" goto installed
+echo 当前使用头像识别和手选英雄。要加上技能识别，请联网后在本目录运行以下命令。
+echo python -I -B tools\prepare_skills.py --fetch
+echo 完成后再双击「一键安装.cmd」。
+:installed
 set "RESULT=0"
 goto finish
 

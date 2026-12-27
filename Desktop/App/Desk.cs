@@ -15,7 +15,7 @@ namespace HexDesk
         private readonly ArsenalPanel arsenal=new ArsenalPanel();
         private readonly ToolsPanel tools=new ToolsPanel();
         private readonly Control[] pages;
-        private readonly Button[] nav=new Button[6];
+        private readonly Button[] nav=new Button[4];
         private readonly Button[] zoom=new Button[3];
         private int zoomChoice=1;
         private readonly ArsenalData planData;
@@ -47,7 +47,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  1.1.7    /    海克斯大乱斗";
+            Text="海斗助手  2.0.2";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -55,24 +55,21 @@ namespace HexDesk
             StartPosition=FormStartPosition.CenterScreen;
             var area=Screen.PrimaryScreen.WorkingArea;
             SuspendLayout();
-            brand=Caption(this,"海斗助手",Mint,22,true);
+            brand=Caption(this,"海斗助手",Ink.Text,20,true);
             planData=new ArsenalData(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"arsenal"));
             equipment=new GearPanel(planData);
+            home=new LiveHome(planData);
             equipment.ToggleBought+=ToggleItem;
             equipment.ResetBought+=()=>{ if (!presenting) { mutedGear.UnionWith(bought);bought.Clear();PlanChanged("已撤销全部已购记录。"); } };
             equipment.FocusChanged+=value=>{
                 if (!presenting && value>=0 && value<=4 && focus!=value) {focus=value;PlanChanged("已更新出装情境。");}
             };
-            pages=new Control[]{query,equipment,review,tools,settings,arsenal};
-            string[] titles={"海克斯对比","出装与组合","选人与复盘","对局工具","捕获设置","装备图鉴"};
-            for (int i=0;i<pages.Length;i++)
-            {
-                int n=i;
-                nav[i]=Btn(this,titles[i],()=>SwitchPage(n));
-                Add(this,pages[i]).Visible=false;
-            }
-            ledger=Add(this,new RoundLedger(query,()=>SwitchPage(1),()=>SwitchPage(0)));
-            ledger.Visible=false;
+            libraryData=new ArsenalData(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"arsenal"));
+            libraryGear=new GearPanel(libraryData);
+            ledger=new RoundLedger(query,()=>SwitchPage(1),()=>SwitchPage(0));
+            pages=new Control[]{query,equipment,review,tools,basic,arsenal,ledger,home,explorer,timeline,library,libraryGear,settings};
+            foreach(var panel in pages)Add(this,panel).Visible=false;
+            SetUpShell();
             recall=Btn(this,"按轮补记",()=>SwitchPage(6));
             recall.AccessibleName="按轮补记与随机模式额外卡";
             state=Btn(this,"离线模式",()=>SwitchPage(4));
@@ -94,7 +91,7 @@ namespace HexDesk
                 Note(LogEvent.Reset);
                 bought.Clear();mutedGear.Clear();BreakHud();hudNote="";restoreGrace=0;
                 focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
-                portraitScans=0;portraitNote="";
+                ClearPortraitIssue();portraitScans=0;portraitNote="";
                 matchWindow=target!=null && target.MatchClient?target.Handle:IntPtr.Zero;matchEnded=false;
                 ResetRounds();
             };
@@ -102,17 +99,20 @@ namespace HexDesk
                 if (!updatingFromScan) { CancelScan();Note(LogEvent.Context,LogReason.Manual); }
                 UpdateContext();
                 if (page>=0) { RefreshPlan(); SyncPanels(); }
-                Say(ShortContext());
+                if(section!=1)Say(ShortContext());
             };
-            review.HeroRequested+=id=> { query.SelectHero(id); SwitchPage(0); };
+
 
             var box=Add(settings,new Canvas {BackColor=Night});
             settings.SizeChanged+=(s,e)=>box.SetBounds((settings.Width-D(856))/2,Math.Max(0,(settings.Height-D(510))/2),D(856),D(510));
-            Put(Caption(box,"单窗口识别",Ink.Text,21,true),22,5,156,40);
+            discoveryButton=new ShellButton("全自动 · 关",ToggleDiscovery){Toggle=()=>discoveryEnabled};
+            Put(Caption(box,"高级设置",Ink.Text,19,true),24,5,120,36);
+            discoveryButton.AccessibleName="全自动切换选人和对局窗口";
             contextLabel=Caption(box,"",Gold,14,true);
             contextLabel.TextAlign=ContentAlignment.MiddleRight;
             Put(contextLabel,168,7,370,36);
-            Put(logSwitch=Btn(box,"实时日志 · 关",ToggleLog),548,7,145,34);
+            logSwitch=new ShellButton("实时日志 · 关",ToggleLog){Toggle=()=>log!=null && log.State==LogState.On};
+            logSwitch.AccessibleName="实时日志";
             Put(logOpen=Btn(box,"打开日志目录",OpenLogDirectory),701,7,129,34);
             Put(selfSwitch=Btn(box,"自动认英雄",ToggleSelf),24,45,146,32);
             Put(Btn(box,"手选或纠正",CorrectSelf),178,45,118,32);
@@ -183,12 +183,13 @@ namespace HexDesk
             Put(Btn(box,"检查系统支持",CheckSystem),434,470,188,36);
             Put(Btn(box,"查看帮助",HelpText),639,470,191,36);
             RefreshPlan();
-            SwitchPage(0);
-            Stop("选择英雄后，点击下方海克斯加入对比。按 / 搜索，悬停查看详情。");
+            SetUpPreferences();
+            SwitchPage(7);
+            Stop("切回英雄联盟即可查看本局。");
             foreach(Control child in Controls) Remember(child,child==review || child==tools,false);
             preferredScale=initialScale;
             Ink.Scale=initialScale;
-            MinimumSize=SizeFromClientSize(new Size(D(948),D(636)));
+            MinimumSize=SizeFromClientSize(new Size(D(948),D(668)));
             ClientSize=new Size(Math.Min(area.Width-34,D(1260)),Math.Min(area.Height-68,D(820)));
             Resize+=(s,e)=>Arrange();
             Arrange(true);
@@ -319,19 +320,11 @@ namespace HexDesk
                 try { equipment.Present(query.Hero.Id,query.Owned,plan,focus); presentedPlan=plan; }
                 finally { presenting=false; }
             }
-            if (page==5) arsenal.Sync(query.Hero.Id,query.Owned);
+            if (page==5) arsenal.Sync(library.Hero.Id,library.Owned);
+            UpdateLive();
             if (page==2) review.Sync(query.Hero.Id,query.Owned,visibleHeroes);
         }
-        private void SwitchPage(int index)
-        {
-            if (index!=0) query.EndCorrection();
-            page=index;
-            for (int i=0;i<pages.Length;i++) { pages[i].Visible=i==index; Mark(nav[i],i==index); }
-            ledger.Visible=index==6;
-            if (index!=1) nav[1].ForeColor=Gold;
-            SyncPanels();
-            Say(index==2 && benchNote.Length>0?benchNote:ShortContext());
-        }
+        private void SwitchPage(int index) { Navigate(index); }
         private void Say(string s) { status.Text=s; }
         private readonly List<Action> metrics=new List<Action>();
         private float preferredScale;
@@ -391,7 +384,7 @@ namespace HexDesk
                 return;
             }
             if(c is TextBoxBase || c is ListControl || c is UpDownBase) return;
-            foreach(Control child in c.Controls) Remember(child,tablePage,fixedBounds || c.Parent==settings);
+            foreach(Control child in c.Controls) Remember(child,tablePage,fixedBounds || c.Parent==settings || c==preferences);
         }
         private Rectangle lastWork;
         private int lastDpi;
@@ -408,7 +401,7 @@ namespace HexDesk
         }
         private float FitScale(int dpi,Size work)
         {
-            float limit=Math.Min((work.Width-48)/950f,(work.Height-100)/638f);
+            float limit=Math.Min((work.Width-48)/950f,(work.Height-100)/670f);
             float automatic=Math.Min(dpi/96f,limit);
             float requested=automatic*(zoomChoice==0?.9f:zoomChoice==2?1.1f:1f);
             return Math.Max(.65f,Math.Min(requested,limit));
@@ -428,7 +421,7 @@ namespace HexDesk
             try
             {
                 MinimumSize=Size.Empty;
-                MinimumSize=SizeFromClientSize(new Size((int)Math.Ceiling(948*preferredScale),(int)Math.Ceiling(636*preferredScale)));
+                MinimumSize=SizeFromClientSize(new Size((int)Math.Ceiling(948*preferredScale),(int)Math.Ceiling(668*preferredScale)));
                 if(suggested.Width>0 && suggested.Height>0 && WindowState==FormWindowState.Normal)
                 {
                     suggested.Width=Math.Max(MinimumSize.Width,suggested.Width);
@@ -449,7 +442,7 @@ namespace HexDesk
         {
             if (layingOut || WindowState==FormWindowState.Minimized || ClientSize.Width<1 || ClientSize.Height<1) return;
             layingOut=true;
-            float fit=Math.Min(preferredScale,Math.Min(ClientSize.Width/948f,ClientSize.Height/636f));
+            float fit=Math.Min(preferredScale,Math.Min(ClientSize.Width/948f,ClientSize.Height/668f));
             float scale=Math.Max(.65f,fit);
             bool changed=force || Math.Abs(scale-Ink.Scale)>.0001f;
             Ink.Scale=scale;
@@ -463,26 +456,12 @@ namespace HexDesk
                     foreach(var apply in metrics) apply();
                     sources.DropDownWidth=D(530);
                 }
-                Put(brand,24,9,119,45);
-                int step=Math.Min(119,(w-406)/6);
-                int[] order={0,1,5,2,3,4};
-                for (int i=0;i<nav.Length;i++)
-                {
-                    nav[order[i]].Font=Face(step<98?13:14,true);
-                    Put(nav[order[i]],140+step*i,12,step-4,38);
-                }
-                Put(recall,w-259,12,112,38); Put(state,w-140,12,122,38);
-                Put(ledger,18,64,w-36,h-106);
-                foreach (var panel in pages) Put(panel,18,64,w-36,h-106);
-                Put(status,20,h-39,w-509,35); Put(snapshot,w-295,h-39,275,35);
-                for(int i=0;i<3;i++)
-                {
-                    zoom[i].Font=Face(13,true);Mark(zoom[i],i==zoomChoice);
-                    Put(zoom[i],w-485+61*i,h-36,57,29);
-                }
+                PlaceShell(w,h);
+                for(int i=0;i<3;i++){zoom[i].Font=Face(14,true);Mark(zoom[i],i==zoomChoice);}
                 if(changed)
                 {
-                    query.Arrange();
+                    query.Arrange();library.Arrange();libraryGear.Arrange();
+                    home.Arrange();timeline.Arrange();explorer.Arrange();
                     ledger.Arrange();
                     equipment.Arrange();
                     arsenal.FitLayout();
@@ -494,7 +473,7 @@ namespace HexDesk
         }
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (page==0 && keyData==Keys.OemQuestion) { query.FocusSearch(); return true; }
+            if ((page==0 || page==10) && keyData==Keys.OemQuestion) { (page==0?query:library).FocusSearch(); return true; }
             return base.ProcessCmdKey(ref msg,keyData);
         }
         protected override void OnShown(EventArgs e) { base.OnShown(e); if(TopLevel) { RefreshMonitor(true); StartMonitoringUI(); } }
@@ -516,6 +495,7 @@ namespace HexDesk
             }
             base.Dispose(disposing);
             if (disposing && planData!=null) planData.Dispose();
+            if (disposing && libraryData!=null) libraryData.Dispose();
         }
     }
 }

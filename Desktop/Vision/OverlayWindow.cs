@@ -29,6 +29,11 @@ namespace HexDesk
         internal int DraftHero, BenchSlot=-1;
         internal Hero[] Roster;
         internal int PriorityCount, Columns;
+        // Roster order remains the logical order for telemetry. Cells only map
+        // the current entries to their display positions.
+        internal int[] Cells;
+        internal int Rows;
+        internal int[] Recent=Array.Empty<int>();
     }
 
     // Layout and painting use native client pixels.
@@ -259,49 +264,64 @@ namespace HexDesk
             return result;
         }
 
+        internal static bool SupportsBench(int w,int h)
+        {
+            return w>=960 && h>=540 && w<=10000 && h<=10000 && Math.Abs(w*9-h*16)<=h*.65;
+        }
         private static List<Strip> DraftRates(Size size,Scene scene)
         {
             var result=new List<Strip>();
             int w=size.Width,h=size.Height;
             if(scene.DraftWidth!=0 && (scene.DraftWidth!=w || scene.DraftHeight!=h)) return result;
             var known=Book.Heroes.Where(hero=>hero.Count>0 && hero.Win>=0 && hero.Win<=1 &&
-                scene.Heroes.Contains(hero.Id)).ToDictionary(hero=>hero.Id);
-            if(known.Count==0) return result;
+                (scene.Heroes.Contains(hero.Id) || scene.RecentSidebar.Contains(hero.Id))).ToDictionary(hero=>hero.Id);
+            if(!scene.Heroes.Any(known.ContainsKey)) return result;
             var priority=scene.Choices.Select(a=>a.Id).Concat(new[]{scene.FocusHero})
                 .Where(known.ContainsKey).Distinct().ToArray();
-            var roster=priority.Concat(scene.Heroes).Distinct().Where(known.ContainsKey).Select(id=>known[id]).ToArray();
+            // Slot order remains independent of OCR enumeration and of team names.
+            var roster=priority.Concat(scene.BenchSlots.Where(scene.Heroes.Contains))
+                .Concat(scene.Heroes.Concat(scene.RecentSidebar).OrderBy(id=>id))
+                .Distinct().Where(known.ContainsKey).Select(id=>known[id]).ToArray();
             // The upper right area sits outside the ten-slot bench and the
             // central choice controls. Keep the top window controls clear.
             float scale=Math.Min(3.5f,Math.Max(.74f,Math.Min(w/1280f,h/720f)));
-            int cols=roster.Length>6 && w>=850 ? 2 : 1;
+            int cols=w>=850 ? 2 : 1;
             int panelW=Math.Min((int)(w*.201f),(int)Math.Round((cols==2?256:179)*scale));
             if(w<850) panelW=Math.Max(panelW,Math.Min(w/3,136));
-            int lineH=(int)Math.Round(23*scale),headH=(int)Math.Round(27*scale);
-            int rows=(roster.Length+cols-1)/cols;
+            int lineH=(int)Math.Round(21*scale),headH=(int)Math.Round(23*scale);
+            // Fixed grid for ten slots, three choices and five sidebar names.
+            // Empty cells stay transparent. Short clients retain the old height limit.
+            int capacity=Math.Min(18/cols,(int)((.73*h-headH)/Math.Max(11,Math.Round(15*scale))));
+            int rows=Math.Max(capacity,(roster.Length+cols-1)/cols);
             if(rows*lineH+headH>.73*h) lineH=(int)((.73*h-headH)/rows);
             if(lineH<11) return result;
             var panel=new Rectangle((int)(w*.945f)-panelW,(int)(h*.083f),panelW,headH+rows*lineH);
-            string header="英雄胜率"+(scene.Status.Contains("近似")?" · 请核对":priority.Length==3?" · 可选在前":
-                priority.Length==1?" · 中央在前":"");
+            string header="英雄胜率"+(scene.Status.Contains("近似")?" · 请核对":"")+
+                (scene.RecentSidebar.Length!=0?" · 灰色为刚才":"");
             result.Add(new Strip{Area=panel,Scale=scale,Roster=roster,PriorityCount=priority.Length,Columns=cols,
+                Rows=rows,Cells=Enumerable.Range(0,roster.Length).ToArray(),Recent=scene.RecentSidebar.ToArray(),
                 Lines=new[]{header}.Concat(roster.Select(a=>a.Name+"  "+Percent(a.Win))).ToArray()});
             if(scene.DraftWidth!=w || scene.DraftHeight!=h) return result;
             var bounds=new Rectangle(Point.Empty,size);
             Func<Rectangle,bool> clear=r=>bounds.Contains(r) && !result.Any(x=>r.IntersectsWith(x.Area)) &&
                 !scene.Obstacles.Any(o=>r.IntersectsWith(Rectangle.FromLTRB(o.Left,o.Top,o.Right,o.Bottom)));
-            if(w>=960 && h>=540 && Math.Abs(w*9-h*16)<=h/4)
+            if(SupportsBench(w,h))
             {
                 // Same pixel grid as the detector. The area directly under the
                 // artwork may contain a name. Leave space for that caption.
                 for(int slot=0;slot<10;slot++)
                 {
                     int id=scene.BenchSlots[slot];
-                    if(!known.ContainsKey(id) || scene.BenchSlots.Count(v=>v==id)!=1) continue;
+                    if(!scene.Heroes.Contains(id) || !known.ContainsKey(id) || scene.BenchSlots.Count(v=>v==id)!=1) continue;
                     int x=(int)Math.Round((640.5+(slot-4.5)*58.6)*w/1280.0);
-                    int width=(int)Math.Round(w*54/1280.0),height=(int)Math.Round(h*19/720.0);
-                    foreach(int y in new[]{80,83,86})
+                    int width=(int)Math.Round(w*56/1280.0),height=(int)Math.Round(h*22/720.0);
+                    foreach(int y in new[]{80,82,84,76,88,92})
                     {
-                        var r=new Rectangle(x-width/2,(int)Math.Round(y*h/720.0),width,height);
+                        // A narrow caption gap can fit a smaller label centred in
+                        // the original lane. Never drift into a neighbouring slot.
+                        int dw=y==82 ? (int)Math.Round(w*50/1280.0) : width;
+                        int dh=y==82 ? (int)Math.Round(h*18/720.0) : height;
+                        var r=new Rectangle(x-dw/2,(int)Math.Round(y*w/1280.0),dw,dh);
                         if(!clear(r)) continue;
                         result.Add(new Strip{Area=r,Scale=scale,DraftHero=id,BenchSlot=slot,
                             Lines=new[]{Percent(known[id].Win)}});
@@ -341,6 +361,17 @@ namespace HexDesk
                 Caption(g,value,box.X,box.Y,box.Width,box.Height,size*factor,color,bold,align);
             }
         }
+        internal static Rectangle DraftCell(Strip s,int cell)
+        {
+            var r=s.Area;
+            int head=(int)Math.Round(23*s.Scale);
+            if(cell<0) return new Rectangle(r.X,r.Y,r.Width,head);
+            int col=cell%s.Columns,row=cell/s.Columns;
+            int w=r.Width,h=r.Height-head;
+            return Rectangle.FromLTRB(r.Left+col*w/s.Columns,r.Top+head+row*h/s.Rows,
+                r.Left+(col+1)*w/s.Columns,r.Top+head+(row+1)*h/s.Rows);
+        }
+
         private static void DrawDraft(Graphics g,Strip s)
         {
             var r=s.Area;
@@ -353,29 +384,32 @@ namespace HexDesk
                 {
                     bool choice=s.BenchSlot<0;
                     g.FillRectangle(choice?emphasis:panel,r);
-                    using(var pen=new Pen(choice?Jade:Color.FromArgb(71,142,147),Math.Max(1,u)))
+                    using(var pen=new Pen(choice?Jade:Color.FromArgb(71,142,147),Math.Max(1,u)){Alignment=PenAlignment.Inset})
                         g.DrawRectangle(pen,r.X,r.Y,r.Width-1,r.Height-1);
-                    DraftText(g,s.Lines[0],r,(choice?16:14)*u,choice?Paper:Jade,true,StringAlignment.Center);
+                    DraftText(g,s.Lines[0],r,(choice?16:15.5f)*u,choice?Paper:Jade,true,StringAlignment.Center);
                     return;
                 }
-                g.FillRectangle(panel,r);
-                int head=(int)Math.Round(27*u);
-                g.FillRectangle(emphasis,r.X,r.Y,r.Width,head);
-                DraftText(g,s.Lines[0],new RectangleF(r.X+7*u,r.Y,r.Width-14*u,head),14*u,Paper,true,StringAlignment.Near);
-                int rows=(s.Roster.Length+s.Columns-1)/s.Columns;
-                float colW=r.Width/(float)s.Columns, rowH=(r.Height-head)/(float)rows;
+                var header=DraftCell(s,-1);
+                if(g.IsVisible(header))
+                {
+                    g.FillRectangle(emphasis,header);
+                    DraftText(g,s.Lines[0],new RectangleF(r.X+7*u,r.Y,r.Width-14*u,header.Height),14*u,Paper,true,StringAlignment.Near);
+                }
                 for(int i=0;i<s.Roster.Length;i++)
                 {
+                    var box=DraftCell(s,s.Cells[i]);
+                    if(!g.IsVisible(box)) continue;
                     var hero=s.Roster[i];
                     bool priority=i<s.PriorityCount;
-                    float left=r.Left+(i%s.Columns)*colW,top=r.Top+head+(i/s.Columns)*rowH;
+                    bool recent=s.Recent.Contains(hero.Id);
+                    float left=box.Left,top=box.Top,colW=box.Width,rowH=box.Height;
                     float rateW=Math.Min(colW*.44f,56*u);
-                    if(priority)g.FillRectangle(emphasis,left,top,colW,rowH);
+                    g.FillRectangle(priority?emphasis:panel,box);
                     g.FillRectangle(line,left,top,colW,Math.Max(1,u*.65f));
                     DraftText(g,hero.Name,new RectangleF(left+5*u,top,colW-rateW-6*u,rowH),13*u,
-                        priority?Amber:Paper,priority,StringAlignment.Near);
+                        recent?Color.FromArgb(156,169,181):priority?Amber:Paper,priority,StringAlignment.Near);
                     DraftText(g,Percent(hero.Win),new RectangleF(left+colW-rateW,top,rateW-4*u,rowH),
-                        13.5f*u,Jade,true,StringAlignment.Far);
+                        13.5f*u,recent?Color.FromArgb(156,169,181):Jade,true,StringAlignment.Far);
                 }
             }
         }
@@ -619,6 +653,106 @@ namespace HexDesk
         }
     }
 
+    internal static class OverlayDelta
+    {
+        internal static bool Position(bool visible,Rectangle actual,Rectangle requested)
+        {
+            return !visible || actual!=requested;
+        }
+
+        static bool Grid(Strip a,Strip b)
+        {
+            return a.Roster!=null && b.Roster!=null && a.Area==b.Area && a.Scale==b.Scale &&
+                a.Columns==b.Columns && a.Rows==b.Rows;
+        }
+
+        // Carry only a position for an independently planned current item.
+        // Clear, monitor moves, DPI changes and scene changes break continuity.
+        internal static void Align(List<Strip> before,List<Strip> next,Scene scene)
+        {
+            if(before.Count==0 || next.Count==0 || scene==null || !Grid(before[0],next[0])) return;
+            var old=before[0];var panel=next[0];
+            var used=new bool[panel.Rows*panel.Columns];
+            for(int i=0;i<panel.Roster.Length;i++)
+            {
+                int n=Array.FindIndex(old.Roster,h=>h.Id==panel.Roster[i].Id);
+                panel.Cells[i]=n<0 ? -1 : old.Cells[n];
+                if(n>=0) used[old.Cells[n]]=true;
+            }
+            for(int i=0;i<panel.Cells.Length;i++)
+            {
+                if(panel.Cells[i]>=0) continue;
+                int free=Array.IndexOf(used,false);
+                panel.Cells[i]=free;
+                used[free]=true;
+            }
+
+            foreach(var item in next.Where(x=>x.DraftHero>0))
+            {
+                var match=before.FirstOrDefault(x=>x.DraftHero==item.DraftHero && x.BenchSlot==item.BenchSlot);
+                if(match==null || item.Area==match.Area) continue;
+                var r=match.Area;
+                // Small central OCR jitter only. Slot centres are fixed by the
+                // detector. A blocked position must never win over current text.
+                if(item.BenchSlot<0 && (Math.Abs(item.Area.X-r.X)>3*item.Scale ||
+                    Math.Abs(item.Area.Y-r.Y)>3*item.Scale)) continue;
+                if(scene.Obstacles.Concat(scene.Choices).Any(o=>r.IntersectsWith(
+                    Rectangle.FromLTRB(o.Left,o.Top,o.Right,o.Bottom)))) continue;
+                if(!next.Any(x=>x!=item && x.Area.IntersectsWith(r))) item.Area=r;
+            }
+        }
+
+        // Lines contains the shop text and card statistics. Include the
+        // remaining graphical states, including equipment icons and locks.
+        private static bool Same(Strip a,Strip b)
+        {
+            if(a.Area!=b.Area || a.Scale!=b.Scale || a.Featured!=b.Featured || a.WarningLine!=b.WarningLine ||
+                a.LinkLine!=b.LinkLine || a.Notice!=b.Notice || a.Corners!=b.Corners || a.Badge!=b.Badge ||
+                a.Name!=b.Name || a.Source!=b.Source || a.Hint!=b.Hint || a.Approximate!=b.Approximate ||
+                a.Docked!=b.Docked || a.DraftHero!=b.DraftHero || a.BenchSlot!=b.BenchSlot ||
+                a.Comparison?.Short!=b.Comparison?.Short || a.Comparison?.Points!=b.Comparison?.Points ||
+                a.Row?.Id!=b.Row?.Id || a.Row?.Tier!=b.Row?.Tier || !a.Lines.SequenceEqual(b.Lines)) return false;
+            var x=a.Shop;var y=b.Shop;
+            if(x==null || y==null) return x==y;
+            return x.Data==y.Data && x.Bought==y.Bought && x.Height==y.Height &&
+                x.WrapReason==y.WrapReason && x.WrapAlternative==y.WrapAlternative && x.WrapWarning==y.WrapWarning &&
+                x.Labels.SequenceEqual(y.Labels) && x.Slots.Length==y.Slots.Length &&
+                x.Slots.Zip(y.Slots,(l,r)=>l.Id==r.Id && l.Bought==r.Bought && l.Locked==r.Locked).All(v=>v);
+        }
+
+        internal static IEnumerable<Rectangle> Changed(List<Strip> before,List<Strip> next,Rectangle client)
+        {
+            if(before.Count==0 || next.Count==0 || !Grid(before[0],next[0]))
+            {
+                if(before.Count!=next.Count || before.Any(x=>x.Roster!=null) || next.Any(x=>x.Roster!=null) ||
+                    !before.Zip(next,Same).All(same=>same)) yield return client;
+                yield break;
+            }
+            var a=before[0];var b=next[0];
+            if(a.Lines[0]!=b.Lines[0]) yield return OverlayLayout.DraftCell(b,-1);
+            foreach(int cell in a.Cells.Union(b.Cells))
+            {
+                int i=Array.IndexOf(a.Cells,cell),j=Array.IndexOf(b.Cells,cell);
+                if(i<0 || j<0 || a.Roster[i].Id!=b.Roster[j].Id || a.Lines[i+1]!=b.Lines[j+1] ||
+                    (i<a.PriorityCount)!=(j<b.PriorityCount) ||
+                    a.Recent.Contains(a.Roster[i].Id)!=b.Recent.Contains(b.Roster[j].Id))
+                    yield return OverlayLayout.DraftCell(b,cell);
+            }
+            foreach(var label in before.Skip(1))
+                if(!next.Skip(1).Any(x=>Same(x,label))) yield return label.Area;
+            foreach(var label in next.Skip(1))
+                if(!before.Skip(1).Any(x=>Same(x,label))) yield return label.Area;
+        }
+
+        internal static void Redraw(Graphics g,Rectangle clip,Color key,List<Strip> current)
+        {
+            // Erase disappeared labels inside the same buffered paint as the
+            // replacement. Never clear the entire transparent surface on a patch.
+            using(var background=new SolidBrush(key)) g.FillRectangle(background,clip);
+            OverlayLayout.Paint(g,current.Where(s=>(s.Roster==null && s.DraftHero==0) || s.Area.IntersectsWith(clip)));
+        }
+    }
+
     public sealed class OverlayWindow : Form
     {
         // Layered + transparent is needed for click-through across processes.
@@ -629,7 +763,9 @@ namespace HexDesk
         private const int NoActivate = 0x0010, NoOwnerZOrder = 0x0200;
         private static readonly IntPtr TopmostHandle = new IntPtr(-1);
         private List<Strip> strips = new List<Strip>();
+        private uint lastDpi;
         private ShopFeed feed;
+        internal IEnumerable<Strip> DraftStrips { get { return strips; } }
 
         // Borrow the planner's icon store on the UI thread. Set before Present
         // when changing hero, selected cards, purchased items or focus.
@@ -652,6 +788,8 @@ namespace HexDesk
             ShowIcon = false;
             BackColor = TransparencyKey = Color.FromArgb(1, 2, 3);
             DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
             SetStyle(ControlStyles.Selectable, false);
         }
 
@@ -676,8 +814,8 @@ namespace HexDesk
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            OverlayDelta.Redraw(e.Graphics,e.ClipRectangle,BackColor,strips);
             base.OnPaint(e);
-            OverlayLayout.Paint(e.Graphics, strips);
         }
 
         public void Present(Rectangle screenBounds, Scene scene, int heroId, int round, int[] owned)
@@ -715,19 +853,27 @@ namespace HexDesk
                 if (Bounds != screenBounds) HideCurrent();
                 // Position before reading window DPI so a monitor move does not
                 // reuse the old scale. Never change the process DPI setting here.
-                if (!SetWindowPos(Handle, TopmostHandle, screenBounds.X, screenBounds.Y,
+                if (OverlayDelta.Position(Visible,Bounds,screenBounds) &&
+                    !SetWindowPos(Handle, TopmostHandle, screenBounds.X, screenBounds.Y,
                     screenBounds.Width, screenBounds.Height, NoActivate | NoOwnerZOrder))
                 {
                     Clear();
                     return;
                 }
                 uint dpi = GetDpiForWindow(Handle);
-                strips = hits.HasValue ? OverlayLayout.PendingIdentity(screenBounds.Size,scene,hits.Value) :
+                var next = hits.HasValue ? OverlayLayout.PendingIdentity(screenBounds.Size,scene,hits.Value) :
                     scene==null ? OverlayLayout.RefreshNotice(screenBounds.Size,dpi) :
                     OverlayLayout.Plan(screenBounds.Size, dpi, scene, heroId, round, owned,feed);
-                if (dpi == 0 || strips.Count == 0 || Bounds != screenBounds) { Clear(); return; }
+                if (dpi == 0 || next.Count == 0 || Bounds != screenBounds) { Clear(); return; }
+                var previous=strips;
+                bool full=!Visible || lastDpi!=dpi;
+                if(!full) OverlayDelta.Align(previous,next,scene);
+                strips=next;
+                lastDpi=dpi;
                 if (!Visible) Show();
-                Invalidate();
+                if(full) Invalidate();
+                else foreach(var patch in OverlayDelta.Changed(previous,next,ClientRectangle).Distinct())
+                    Invalidate(patch);
             }
             catch (Win32Exception) { Clear(); }
             catch (EntryPointNotFoundException) { Clear(); }
@@ -745,6 +891,7 @@ namespace HexDesk
         {
             if (IsDisposed || Disposing) return;
             if (Visible) Hide();
+            lastDpi=0;
             strips.Clear();
         }
     }

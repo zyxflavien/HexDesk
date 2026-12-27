@@ -12,18 +12,75 @@ namespace HexDesk
         {
             if (frame == null || frame.Bench == null) return;
             frame.Bench.Clear();
+            if (frame.BenchSlots == null) return;
             Array.Clear(frame.BenchSlots,0,frame.BenchSlots.Length);
             if (bgra == IntPtr.Zero || !String.IsNullOrEmpty(frame.Error) ||
+                frame.BenchSlots.Length != 10 || frame.CardLayout != 0 ||
                 width < 960 || height < 540 || width > 10000 || height > 10000 ||
-                Math.Abs(width * 9 - height * 16) > height / 4 ||
-                stride < width * 4 || (long)stride * height > Int32.MaxValue ||
-                !BenchMatcher.IsSelection(frame.Lines, width, height)) return;
+                Math.Abs(width * 9 - height * 16) > height * .65 ||
+                stride < width * 4 || (long)stride * height > Int32.MaxValue) return;
 
-            BenchMatcher.Read(frame.Bench, frame.BenchSlots, bgra, width, height, stride);
+            int minimum = BenchMatcher.RequiredSlots(frame.Lines, width, height);
+            if (minimum < 0) return;
+            if (minimum == 0 && Math.Abs(width * 9 - height * 16) <= height / 4)
+            {
+                BenchMatcher.Read(frame.Bench, frame.BenchSlots, bgra, width, height, stride);
+                if (frame.Bench.Count != 0) return;
+            }
+            BenchMatcher.ReadLocked(frame.Bench, frame.BenchSlots, bgra, width, stride, Math.Max(1,minimum));
         }
 
         private static class BenchMatcher
         {
+            // Return 0 for the original selection gate, -1 for unrelated scenes.
+            // After locking in, require independent cues at expected UI positions
+            // plus physical slot frames and actual portrait matches in this frame.
+            internal static int RequiredSlots(List<OcrLine> lines, int width, int height)
+            {
+                if (lines == null || lines.Count == 0 || lines.Count > 1024) return -1;
+                var allies = new HashSet<int>();
+                var rows = new HashSet<int>();
+                var opponents = new HashSet<int>();
+                bool mode = false, skills = false;
+                foreach (var line in lines)
+                {
+                    if (line == null || String.IsNullOrEmpty(line.Text)) continue;
+                    string s = line.Text.Replace(" ", "").Replace("　", "");
+                    if (s == "商店" || s.Contains("装备商店") || s.Contains("所有物品") ||
+                        s.Contains("配装方案") || s.Contains("对局结算") || s.Contains("再来一局"))
+                        return -1;
+                    double x = (line.X + line.Width * .5) / width;
+                    double y = (line.Y + line.Height * .5) / height;
+                    if (x > .73 && x < .96 && y > .87 && y < 1 && s.EndsWith("大乱斗",StringComparison.Ordinal))
+                        mode = true;
+                    if (x > .41 && x < .59 && y > .78 && y < .96 &&
+                        (s.EndsWith("览技能",StringComparison.Ordinal) || s=="查看技能" || s=="阅读技能"))
+                        skills = true;
+                    if (x > .79 && x < .97 && s.Length >= 3 && s.StartsWith("对手",StringComparison.Ordinal)
+                        && s[2] >= '1' && s[2] <= '5' && (s.Length == 3 || s[3] == ':' || s[3] == '：'))
+                    {
+                        int index = s[2] - '1';
+                        if (Math.Abs(y - (.185 + .112 * index)) < .044) opponents.Add(index);
+                    }
+                    if (x < .06 || x > .22 || y < .115 || y > .68 || s.Length < 2) continue;
+                    int row = (int)Math.Round((y - .175) / .112);
+                    if (row < 0 || row >= 5 || Math.Abs(y - (.175 + .112 * row)) > .04) continue;
+                    foreach (var hero in Book.Heroes)
+                        if (hero.Title == s || hero.Name == s)
+                        {
+                            rows.Add(row);
+                            allies.Add(hero.Id);
+                            break;
+                        }
+                }
+                if (IsSelection(lines,width,height)) return 0;
+                int left = Math.Min(allies.Count, rows.Count);
+                bool roster = left >= 2 || opponents.Count >= 2;
+                if ((roster && (mode || skills)) || (left >= 2 && opponents.Count >= 2)) return 1;
+                if ((mode && skills) || opponents.Count >= 3 || left >= 2) return 3;
+                return -1;
+            }
+
             // Windows OCR may split Han characters and misread the large title.
             // Require distinct cues in their own parts of the client.
             internal static bool IsSelection(List<OcrLine> lines, int width, int height)
@@ -66,6 +123,86 @@ namespace HexDesk
 
             private const int Grid = 12;
             private const int Samples = Grid * 3;
+            private static double Center(int slot) { return 640.5 + (slot - 4.5) * 58.6; }
+
+            // Measure opposing edges at a common offset across all ten cells.
+            // A single bright seam or a row of isolated faces cannot anchor it.
+            private static double Edge(double[] profile, int p)
+            {
+                double peak = 0;
+                for (int j = p-1; j <= p+1; j++)
+                    peak = Math.Max(peak, Math.Abs(profile[j] - profile[j-1]));
+                return peak;
+            }
+
+            private static bool Locate(double[][] profiles, out double offset)
+            {
+                offset = 0;
+                double best = 0;
+                for (int d = -5; d <= 5; d++)
+                {
+                    int pairs = 0;
+                    double sum = 0;
+                    foreach (var p in profiles)
+                    {
+                        double contrast = Math.Min(Edge(p, 11+d), Edge(p, 59+d));
+                        if (contrast >= 10) pairs++;
+                        sum += Math.Min(40, contrast);
+                    }
+                    if (pairs < 6 || sum < 115) continue;
+                    double strength = sum - Math.Abs(d);
+                    if (strength > best) { best = strength; offset = d; }
+                }
+                return best > 0;
+            }
+
+            private static bool FindFrames(IntPtr pixels, int stride, double scale, out double dx, out double dy)
+            {
+                dx = dy = 0;
+                var horizontal = new double[10][];
+                var vertical = new double[10][];
+                for (int i=0; i<10; i++)
+                {
+                    horizontal[i] = new double[70];
+                    vertical[i] = new double[70];
+                }
+                // Normalize only the top band. Slot frames, including empty
+                // frames, are about 50 pixels wide in a 1280-wide client.
+                int left = (int)(320 * scale);
+                var row = new byte[4 * ((int)Math.Ceiling(960 * scale) - left)];
+                for (int y=0; y<70; y++)
+                {
+                    int py = (int)((y+.5)*scale);
+                    Marshal.Copy(IntPtr.Add(pixels, py*stride + left*4), row, 0, row.Length);
+                    for (int i=0; i<10; i++)
+                    {
+                        int origin = (int)Math.Round(Center(i)) - 35;
+                        for (int x=0; x<70; x++)
+                        {
+                            int p = 4*((int)((origin+x+.5)*scale) - left);
+                            double gray = (row[p]+6*row[p+1]+3*row[p+2])/320.0;
+                            if (y >= 17 && y < 49) horizontal[i][x] += gray;
+                            if (x >= 19 && x < 51) vertical[i][y] += gray;
+                        }
+                    }
+                }
+                return Locate(horizontal,out dx) && Locate(vertical,out dy);
+            }
+
+            internal static void ReadLocked(List<int> result, int[] slots, IntPtr pixels, int width,
+                int stride, int minimum)
+            {
+                double scale = width / 1280.0, dx, dy;
+                if (!FindFrames(pixels, stride, scale, out dx, out dy)) return;
+                ReadRow(result, slots, pixels, scale, scale, stride, dx, dy, true);
+                int count = 0;
+                foreach (int id in slots) if (id > 0) count++;
+                if (count < minimum)
+                {
+                    result.Clear();
+                    Array.Clear(slots,0,slots.Length);
+                }
+            }
             private sealed class Reference
             {
                 internal int Id;
@@ -167,15 +304,40 @@ namespace HexDesk
 
             internal static void Read(List<int> result, int[] slots, IntPtr pixels, int width, int height, int stride)
             {
+                ReadRow(result,slots,pixels,width / 1280.0,height / 720.0,stride,0,0,false);
+            }
+
+            private static void ReadRow(List<int> result, int[] slots, IntPtr pixels, double sx, double sy,
+                int stride, double dx, double dy, bool registered)
+            {
                 Prepare(Book.Heroes);
                 if (references.Count < 2) return;
                 // Ten 50px squares at the top of a 1280x720 client. Exclude
                 // the frame and the text below it, rescale to client pixels.
-                double sx = width / 1280.0, sy = height / 720.0;
                 for (int slot = 0; slot < 10; slot++)
                 {
-                    double x = (640.5 + (slot - 4.5) * 58.6) * sx;
-                    int id = Identify(Feature(pixels, stride, x, 35 * sy, 42 * sx, 42 * sy));
+                    double x = (Center(slot) + dx) * sx;
+                    double y = (35+dy) * sy;
+                    var values = Feature(pixels, stride, x, y, 42 * sx, 42 * sy);
+                    int id = Identify(values);
+                    if (registered && id == 0 && values != null)
+                    {
+                        // Resampling and integer slot boundaries can leave a
+                        // one-pixel error. Only accept agreeing nearby reads.
+                        int matches = 0;
+                        for (int j=0; j<9; j++)
+                        {
+                            if (j == 4) continue;
+                            double px = x + (j%3 - 1)*sx;
+                            double py = y + (j/3 - 1)*sy;
+                            int alt = Identify(Feature(pixels,stride,px,py,42*sx,42*sy));
+                            if (alt == 0) continue;
+                            if (id > 0 && id != alt) { id = 0; break; }
+                            id = alt;
+                            matches++;
+                        }
+                        if (matches < 2) id = 0;
+                    }
                     if(id<=0) continue;
                     if(result.Contains(id))
                     {
