@@ -16,6 +16,13 @@ namespace HexDesk
 
     internal enum HudRead { Skipped, NoMatch, LowScore, LowMargin, Hit, Unavailable }
 
+    internal enum InventoryState
+    {
+        None, Off, NotAutomatic, Untrusted, NoHero, Restore, Throttled, Foreground,
+        Offer, Shop, OtherScene, Blank, MissingPixels, Failed, Ambiguous, NoHit,
+        Confirming, Confirmed, AlreadyHeld, Ignored, Limit
+    }
+
     internal enum SelfEvidence { None, Portrait, Skills, Both, Conflict }
 
     public sealed class ScanFrame
@@ -26,6 +33,7 @@ namespace HexDesk
         // Fixed left-to-right slots. Zero means no reliable portrait at this location.
         public readonly int[] BenchSlots = new int[10];
         public Dictionary<int, Dictionary<int, float>> IconScores = new Dictionary<int, Dictionary<int, float>>();
+        internal readonly List<OcrLine> SkinText = new List<OcrLine>();
         public List<OcrLine> CardText = new List<OcrLine>();
         public int CardLayout;
         public int SelfHero;
@@ -35,7 +43,10 @@ namespace HexDesk
         internal SelfEvidence SelfSource;
         internal int SkillSlots;
         internal float SkillScore,SkillMargin;
-        internal bool HudChecked;
+        internal bool HudChecked,HudScanned;
+        internal InventoryState HudState;
+        internal int HudRaw,HudAmbiguous,HudEvidence,HudAdded,HudText;
+        internal int[] HudOffered=Array.Empty<int>(),HudIds=Array.Empty<int>(),HudCounts=Array.Empty<int>();
         internal int[] HeldItems=Array.Empty<int>(),HeldAugments=Array.Empty<int>();
         public float SelfScore, SelfMargin;
         public string Error = "";
@@ -43,6 +54,17 @@ namespace HexDesk
 
     public static partial class CaptureService
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
+        [DllImport("HexCapture.dll", CallingConvention=CallingConvention.StdCall, ExactSpelling=true)]
+        private static extern int HexBorderMode(int mode);
+        internal static int BorderMode(int mode)
+        {
+            try { return HexBorderMode(mode); }
+            catch(EntryPointNotFoundException) { return -1; }
+            catch(DllNotFoundException) { return -4; }
+            catch(BadImageFormatException) { return -4; }
+        }
+
         static partial void DetectBench(ScanFrame frame, IntPtr bgra, int width, int height, int stride);
         static partial void DetectCardIcons(ScanFrame frame, IntPtr bgra, int width, int height, int stride);
 
@@ -209,9 +231,9 @@ namespace HexDesk
                 }
                 // Negative X is reserved for local description lines. No change
                 // to the title OCR collection or to the native function signature.
-                var target = x < 0 ? frame.CardText : frame.Lines;
+                var target = y < 0 ? frame.SkinText : x < 0 ? frame.CardText : frame.Lines;
                 target.Add(new OcrLine { Text = JoinHan(text), X = x < 0 ? -1-x : x,
-                    Y = y, Width = w, Height = h });
+                    Y = y < 0 ? -1-y : y, Width = w, Height = h });
             };
             // This pointer is borrowed for this call only. Never cache or enqueue it.
             BenchSink bench = (pixels, width, height, stride) =>
@@ -295,7 +317,10 @@ namespace HexDesk
         // Recheck the target before each detector and discard interrupted reads.
         internal static void MatchInventory(ScanFrame f,IntPtr pixels,int w,int h,int stride,Func<ScanFrame,bool> allowed)
         {
-            f.HudChecked=false;
+            f.HudChecked=f.HudScanned=false;
+            f.HudState=InventoryState.MissingPixels;
+            f.HudRaw=f.HudAmbiguous=f.HudEvidence=f.HudAdded=f.HudText=0;
+            f.HudOffered=f.HudIds=f.HudCounts=Array.Empty<int>();
             f.HeldItems=f.HeldAugments=Array.Empty<int>();
             if (allowed==null || pixels==IntPtr.Zero || w<800 || h<480 || w>10000 || h>10000 ||
                 stride<4*w || (long)h*stride>int.MaxValue || f.Width!=w || f.Height!=h ||
@@ -305,13 +330,33 @@ namespace HexDesk
                 if (!allowed(f)) return;
                 var gear=HudItems.Detect(pixels,w,h,stride);
                 if (!allowed(f)) return;
-                var cards=HudAugments.Detect(pixels,w,h,stride);
+                f.HudScanned=true;
+                int raw,ambiguous;
+                var cards=HudAugments.Detect(pixels,w,h,stride,f.HudOffered,out raw,out ambiguous);
                 if (!allowed(f)) return;
                 f.HeldItems=CheckIds(gear,6);
-                f.HeldAugments=CheckIds(cards,4);
+                // Exclude repeated, unknown or invalid identities individually.
+                var accepted=new List<int>();
+                if(cards!=null && cards.Length<=64)
+                {
+                    var duplicate=new HashSet<int>();
+                    foreach(int id in cards)
+                        if(id>0 && Book.Augments.Exists(a=>a.Id==id))
+                        {
+                            if(accepted.Contains(id))duplicate.Add(id);
+                            else accepted.Add(id);
+                        }
+                    accepted.RemoveAll(duplicate.Contains);
+                    ambiguous+=duplicate.Count;
+                }
+                f.HudRaw=Math.Min(64,Math.Max(0,raw));
+                f.HudAmbiguous=Math.Min(64,Math.Max(0,ambiguous));
+                if(accepted.Count<=Book.MaxOwned) f.HeldAugments=accepted.ToArray();
+                else f.HudAmbiguous=accepted.Count;
+                f.HudState=InventoryState.None;
                 f.HudChecked=true;
             }
-            catch(Exception) { f.HeldItems=f.HeldAugments=Array.Empty<int>(); }
+            catch(Exception) { f.HudState=InventoryState.Failed;f.HeldItems=f.HeldAugments=Array.Empty<int>(); }
         }
         private static int[] CheckIds(int[] values,int limit)
         {

@@ -114,12 +114,12 @@ namespace HexDesk
                 bool prior=matchEnded || waiting || managedStage==1;
                 bool identified=!prior && query.Confirmed;
                 var compared=prior?Array.Empty<int>():!identified && liveStage=="选卡"?provisional:query.Compared;
-                string key=stage+"|"+PortraitHelp+"|"+identified+"|"+prior+"|"+query.Hero.Id+"|"+query.Round+"|"+IsPaused+"|"+
+                string key=stage+"|"+DraftStatus+"|"+HomeInventory+"|"+PortraitHelp+"|"+identified+"|"+prior+"|"+query.Hero.Id+"|"+query.Round+"|"+IsPaused+"|"+
                     planKey+"|"+string.Join(",",compared)+"|"+string.Join(",",seen)+"|"+string.Join(",",query.Owned);
                 if(lastHome!=key)
                 {
                     home.Present(identified?query.Hero:null,identified,stage,prior?0:query.Round,prior?Array.Empty<int>():query.Owned,
-                        compared,identified?plan:null,seen,IsPaused,PortraitHelp);
+                        compared,identified?plan:null,seen,IsPaused,PortraitHelp,HomeInventory,DraftStatus);
                     lastHome=key;
                 }
             }
@@ -135,6 +135,44 @@ namespace HexDesk
             logHint.Text=log==null?"默认关闭。开启后可以在复盘查看时间线。":
                 log.State==LogState.WriteFailed || log.State==LogState.SettingFailed?"记录暂停了。点右侧重试关闭，再检查磁盘权限。":
                 log.State==LogState.On?"仅保存在本机，不含截图、聊天和账号。可在复盘查看。":"默认关闭。开启后记录识别结果，重启也会保留开关。";
+        }
+        private ShellButton borderSwitch;
+        private Label borderHint;
+        private int borderState;
+        private bool borderRequested;
+        private long borderCheck;
+        private Func<int,int> borderMode=CaptureService.BorderMode;
+        private void ToggleBorder()
+        {
+            // Access prompts are only allowed from this explicit click.
+            bool enable=!borderRequested;
+            borderRequested=enable;
+            ApplyBorder(borderMode(enable?1:0));
+        }
+        private void PollBorder()
+        {
+            if(!borderRequested || clock.ElapsedMilliseconds<borderCheck)return;
+            ApplyBorder(borderMode(2));
+        }
+        private void ApplyBorder(int code)
+        {
+            borderCheck=clock.ElapsedMilliseconds+(code==2?250:1800);
+            borderState=code;
+            borderRequested=code==1 || code==2;
+            borderSwitch.Text="隐藏捕获黄框 · "+(code==1?"开":code==2?"申请中":"关");
+            switch(code)
+            {
+                case 0:borderHint.Text="使用系统默认边框。开启时可能需要 Windows 许可，仅本次运行有效。";break;
+                case 1:borderHint.Text="已获许可，已请求隐藏。系统仍可能显示边框，关闭可恢复默认。";break;
+                case 2:borderHint.Text="等待 Windows 许可。再次点击可取消隐藏，系统仍可能显示授权窗口。";break;
+                case -1:borderHint.Text="当前 Windows 或捕获组件不支持隐藏黄框，仍可正常识别。";break;
+                case -2:borderHint.Text="系统未授予许可，保留黄框。需要时可再次尝试。";break;
+                case -3:borderHint.Text="系统要求带应用包身份和相应权限的版本，当前版本无法隐藏。";break;
+                default:borderHint.Text="未能确认系统边框状态，请重新尝试或重启助手。";break;
+            }
+            borderHint.ForeColor=code<0?Gold:Soft;
+            borderSwitch.AccessibleDescription=borderHint.Text;
+            borderSwitch.Invalidate();
         }
         private void PauseFromHome()
         {
@@ -215,7 +253,7 @@ namespace HexDesk
                     g.DrawLines(p,new[]{new Point(D(23),D(32)),new Point(D(33),D(27)),new Point(D(41),D(32)),new Point(D(51),D(26))});
                 }
                 Fill(g,Gold,new Rectangle(D(35),D(19),D(5),D(5)));
-                Write(g,"2.0.3",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
+                Write(g,"2.0.5",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
             };
         }
         private void SetUpPreferences()
@@ -235,26 +273,31 @@ namespace HexDesk
             pauseButton=Btn(active,"暂停识别",PauseFromHome);Put(pauseButton,597,22,139,44);
             pauseButton.BackColor=Selected;pauseButton.ForeColor=Mint;
             var rows=Add(preferences,new Canvas());
-            Put(rows,0,162,760,254);
+            Put(rows,0,157,760,272);
             rows.Paint+=(s,e)=>{
-                for(int i=1;i<=2;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(84*i),rows.Width-D(48),Math.Max(1,D(1))));
+                for(int i=1;i<=3;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(68*i),rows.Width-D(48),Math.Max(1,D(1))));
             };
-            string[] name={"全自动","实时日志","界面大小"};
-            string[] desc={"自动寻找选人和对局窗口。关闭后，重启也保持关闭。","","只调整助手窗口，不改变游戏和浮窗。"};
-            for(int i=0;i<3;i++)
+            string[] name={"全自动","实时日志","隐藏捕获黄框","界面大小"};
+            string[] desc={"自动寻找选人和对局窗口。关闭后，重启也保持关闭。","","","只调整助手窗口，不改变游戏和浮窗。"};
+            for(int i=0;i<4;i++)
             {
-                int top=i*84;
-                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+10,320,31);
+                int top=i*68;
+                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+4,320,30);
                 var hint=Caption(rows,desc[i],Soft,13);
-                Put(hint,24,top+41,i==2?425:575,29);
+                Put(hint,24,top+33,i==3?425:575,29);
+                if(i==2)borderHint=hint;
                 if(i==1)logHint=hint;
             }
-            Add(rows,discoveryButton);Put(discoveryButton,618,20,121,44);
-            Add(rows,logSwitch);Put(logSwitch,618,104,121,44);
+            Add(rows,discoveryButton);Put(discoveryButton,618,12,121,44);
+            Add(rows,logSwitch);Put(logSwitch,618,80,121,44);
+            borderSwitch=new ShellButton("隐藏捕获黄框 · 关",ToggleBorder){Toggle=()=>borderState==1};
+            borderSwitch.AccessibleName="隐藏捕获黄框";
+            Add(rows,borderSwitch);Put(borderSwitch,618,148,121,44);
+            ApplyBorder(0);
             for(int i=0;i<zoom.Length;i++)
             {
                 Add(rows,zoom[i]);
-                Put(zoom[i],504+i*78,190,75,39);
+                Put(zoom[i],504+i*78,219,75,39);
             }
             advancedButton=Btn(preferences,"高级设置   ›",()=>SwitchPage(12));
             Put(advancedButton,597,439,163,42);advancedButton.ForeColor=Mint;

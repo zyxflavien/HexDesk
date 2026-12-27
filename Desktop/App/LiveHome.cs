@@ -29,7 +29,7 @@ namespace HexDesk
         private GearStep[] route = Array.Empty<GearStep>();
         private ArsenalData icons;
         private bool ownIcons, triedIcons, paused, draft;
-        private string stage = "", portraitHelp = "";
+        private string stage = "", portraitHelp = "", inventory = "", draftHint = "";
         private bool NeedHero => portraitHelp.Length>0;
         private int round, hot = None, pressed = None, cursor = None, w, h, gap, pad;
         private Rectangle banner, primary, pauseButton, tray, left, right;
@@ -72,7 +72,7 @@ namespace HexDesk
         }
 
         internal void Present(Hero hero, bool confirmed, string stage, int round, int[] owned,
-            int[] compared, GearPlan plan, int[] visibleHeroes, bool paused, string issue = null)
+            int[] compared, GearPlan plan, int[] visibleHeroes, bool paused, string issue = null, string inventoryStatus = null,string carried = null)
         {
             bool lastMode = Overview;
             int lastAction = MainPage;
@@ -80,6 +80,9 @@ namespace HexDesk
             int current = round>=1 && round<=4 ? round : 0;
             this.stage = (stage ?? "").Trim().Replace('\r',' ').Replace('\n',' ');
             this.paused = paused;
+            inventory=inventoryStatus??"";
+            draftHint=carried??"";
+            AccessibleDescription=draftHint.Length>0?draftHint:inventory;
             bench = (visibleHeroes ?? Array.Empty<int>()).Where(heroes.ContainsKey).Distinct()
                 .Select(id=>heroes[id]).ToArray();
             held = (owned ?? Array.Empty<int>()).Where(cards.ContainsKey).Distinct().Take(Book.MaxOwned).ToArray();
@@ -98,7 +101,7 @@ namespace HexDesk
                 }
             }
             me = active;
-            portraitHelp = !paused && !draft && me==null ? issue ?? "" : "";
+            portraitHelp = !paused && !draft && me==null ? (draftHint.Length>0?draftHint:issue??"") : "";
             AccessibleName=NeedHero ? "本局 · "+portraitHelp+" · 手选英雄" : "本局";
             this.round = current;
             gear = me!=null && !draft ? plan : null;
@@ -411,10 +414,12 @@ namespace HexDesk
                 Status(g,textX,top,width);
                 string title=paused?"自动识别已暂停":draft?"备战席已就绪":NeedHero?portraitHelp:UnknownCards?"等待确认英雄":"准备好，随时开局";
                 if(me!=null && !paused) title=me.Name;
+                if(draftHint.Length>0 && !paused) title=draftHint;
                 string sub=paused?"继续识别后，将根据前台对局更新本页。":draft?"按画面顺序查看胜率，挑选适合这局的英雄。":
                     NeedHero?"切回游戏会继续识别，也可以现在手选，保留本局记录。":
                     UnknownCards?"确认本人英雄后，即可查看这组卡的胜率。":"回到游戏前台，识别到英雄后自动显示选卡与出装。";
-                Label(g,title,textX,top+32,width,54,Ink.Text,bh>=300?36:31,true);
+                if(draftHint.Length>0 && !paused) sub=draft?"进局后用头像和技能复核，换人会重新核对。":"正在复核头像与技能。英雄不对时，可手选纠正。";
+                Label(g,title,textX,top+32,width,54,Ink.Text,draftHint.Length>0?24:bh>=300?36:31,true);
                 Label(g,sub,textX,top+90,width+20,28,Soft,15);
                 string action=paused?"继续识别":draft?"对比英雄":NeedHero?"手选英雄":UnknownCards?"确认英雄":"查海克斯";
                 Tile(g,primary,hot==Primary?C(0x81F3D9):Mint,9);
@@ -430,6 +435,13 @@ namespace HexDesk
                 x+=d+28;
                 int top=(bh-98)/2,width=(int)(w*.59)-x;
                 Status(g,x,top,width);
+                if(inventory.Length>0)
+                {
+                    var lines=inventory.Split('\n');
+                    int right=w-pad, span=Math.Min(364,w*38/100), yy=Math.Max(55,(bh-46)/2);
+                    Label(g,lines[0],right-span,yy,span,23,Mint,14,true,true);
+                    if(lines.Length>1)Label(g,lines[1],right-span,yy+23,span,22,Soft,13,false,true);
+                }
                 int font=me.Name.Length>7?23:bh>=175?32:28;
                 int nameW=Math.Min(width,TextRenderer.MeasureText(me.Name,Face(font,true),Size.Empty,
                     TextFormatFlags.NoPadding).Width*100/Math.Max(1,D(100))+5);

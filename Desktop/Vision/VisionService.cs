@@ -27,6 +27,7 @@ namespace HexDesk
         internal int DraftWidth,DraftHeight;
         internal DraftLabel[] Choices = Array.Empty<DraftLabel>();
         internal int FocusHero;
+        internal bool DraftEstimate;
         internal bool DraftContext,StrongDraft,Choosing,LockedDraft,Stabilized,PickButtonAndHeader,RecheckingChoices;
         internal DraftLabel[] CenterNames=Array.Empty<DraftLabel>();
         internal Scene WithChoices(DraftLabel[] rows)
@@ -277,7 +278,7 @@ namespace HexDesk
             }
             boxes.RemoveAll(marked.Contains);
             scene.Owned = scene.Owned.Distinct().ToList();
-            if (scene.Owned.Count > 4) scene.Owned.Clear();
+            if (scene.Owned.Count>Book.MaxOwned) scene.Owned.Clear();
         }
 
         private sealed class Hit
@@ -638,7 +639,7 @@ namespace HexDesk
 
         // A short-lived refresh hint is meaningful only on a continuing offer.
         // The caller separately verifies the same foreground client and bounds.
-        internal static bool SafeRefresh(ScanFrame frame)
+        internal static bool SafeRefresh(ScanFrame frame,bool allowOwned=false)
         {
             if (frame==null || !string.IsNullOrEmpty(frame.Error) || frame.Bench==null || frame.Bench.Count!=0 ||
                 frame.Width<320 || frame.Width>32768 || frame.Height<180 || frame.Height>32768 ||
@@ -654,7 +655,8 @@ namespace HexDesk
                     text.Contains("接受对局") || text.Contains("寻找对局") || text.Contains("计分板") ||
                     text.Contains("记分板") || text.Contains("组队大厅") || text.Contains("开始游戏") ||
                     text.Contains("模拟卡面") || text.Contains("进入队列") || text.Contains("房间设置") ||
-                    text.Contains("准备就绪") || text.Contains("对战面板") || PartialConflicts.Any(text.Contains)) return false;
+                    text.Contains("准备就绪") || text.Contains("对战面板") ||
+                    PartialConflicts.Any(t=>text.Contains(t) && !(allowOwned && IsOwned(t)))) return false;
             }
             return true;
         }

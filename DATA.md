@@ -63,7 +63,7 @@ python -I -B tools/prepare_skills.py --fetch
 python -B tools/prepare_icons.py
 ```
 
-生成的 `Desktop/Portrait/LocalIcons.cs` 仅供本机使用。更换快照时重新生成，或将它移出源码树后再构建。共享图案或过于相似的海克斯仍需手动补记。
+生成的 `Desktop/Portrait/LocalIcons.cs` 仅供本机使用。更换快照时重新生成，或将它移出源码树后再构建。相同或极相似的图标会保留为一组。只有图像证据足够强且本局候选能唯一对应时，才会使用组内的具体海克斯。无法区分时请手动补记。
 
 ## 编译与更新
 

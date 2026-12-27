@@ -180,6 +180,7 @@ namespace HexDesk
                 bool demo = (scene.Status ?? "").StartsWith("演示", StringComparison.Ordinal);
                 string source = hero.Name + (round == 0 ? " · 全轮" : " · 第" + round + "轮") +
                     (demo ? " · 演示" : approximate ? " · 近似" : "");
+                if(scene.DraftEstimate)source=hero.Name+" · 选人待核"+(approximate?" · 近似":"");
                 foreach (var c in cards)
                 {
                     Stat stat;

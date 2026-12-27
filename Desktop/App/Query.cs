@@ -344,11 +344,12 @@ namespace HexDesk
             Reload();
             return owned.Count-before;
         }
-        internal void ApplyScene(Scene scene)
+        internal bool IgnoredHud(int id)=>dismissed.Contains(id);
+        internal void ApplyScene(Scene scene,bool acceptOwned=true)
         {
             // Explicit owned labels only. Manual undo suppresses repeat OCR until re-confirmed.
             foreach (int id in scene.Owned.Where(names.ContainsKey))
-                if (owned.Count<4 && !owned.Contains(id) && !dismissed.Contains(id) && !scene.Cards.Any(c=>c.Id==id))
+                if (acceptOwned && owned.Count<Book.MaxOwned && !owned.Contains(id) && !dismissed.Contains(id) && !scene.Cards.Any(c=>c.Id==id))
                 { owned.Add(id); recognized.Add(id); PickNoted?.Invoke(id,-1); }
             cards.RemoveAll(owned.Contains);
             if (scene.Cards.Count==3 || scene.Cards.Count==4)

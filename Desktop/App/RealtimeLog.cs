@@ -36,6 +36,10 @@ namespace HexDesk
         internal LogLayer Layer;
         internal LogIdentity Identity;
         internal HudRead Portrait;
+        internal InventoryState HudState;
+        internal bool HudScanned,HudChecked;
+        internal int HudRaw,HudAmbiguous,HudOffered,HudText,HudEvidence,HudAdded;
+        internal int[] HudIds,HudCounts;
         internal SelfEvidence Source;
         internal int SkillSlots;
         internal double SkillScore,SkillMargin;
@@ -72,6 +76,20 @@ namespace HexDesk
             fields["width"]=Width;
             fields["height"]=Height;
             fields["layout"]=Layout;
+            if(HudState!=InventoryState.None)
+            {
+                fields["hudReason"]=HudState.ToString();
+                fields["hudScanned"]=HudScanned;
+                fields["hudChecked"]=HudChecked;
+                fields["hudOffered"]=HudOffered;
+                fields["hudRawHits"]=HudRaw;
+                fields["hudAmbiguous"]=HudAmbiguous;
+                fields["hudTextCount"]=HudText;
+                fields["hudCandidates"]=HudIds;
+                fields["hudVotes"]=HudCounts;
+                fields["hudEvidence"]=HudEvidence;
+                fields["hudAdded"]=HudAdded;
+            }
             fields["portrait"]=Portrait.ToString();
             if(Portrait!=HudRead.Skipped)
             {
@@ -454,6 +472,14 @@ namespace HexDesk
             {
                 e.Width=f.Width;e.Height=f.Height;e.Layout=f.CardLayout;
                 e.Portrait=f.SelfRead;e.Source=f.SelfSource;
+                if(mode==LogMode.Automatic || mode==LogMode.Shortcut || mode==LogMode.Manual)
+                {
+                    e.HudState=f.HudState;e.HudScanned=f.HudScanned;e.HudChecked=f.HudChecked;
+                    e.HudRaw=f.HudRaw;e.HudAmbiguous=f.HudAmbiguous;e.HudOffered=f.HudOffered.Length;
+                    e.HudIds=f.HudIds.Take(Book.MaxOwned).ToArray();
+                    e.HudCounts=f.HudCounts.Take(Book.MaxOwned).ToArray();
+                    e.HudText=f.HudText;e.HudEvidence=f.HudEvidence;e.HudAdded=f.HudAdded;
+                }
                 e.SkillSlots=f.SkillSlots>=0 && f.SkillSlots<=4?f.SkillSlots:0;
                 e.SkillScore=Unit(f.SkillScore);e.SkillMargin=Unit(f.SkillMargin);
                 e.Candidate=f.SelfSource!=SelfEvidence.Conflict && f.SelfSource!=SelfEvidence.None &&

@@ -47,7 +47,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  2.0.3";
+            Text="海斗助手  2.0.5";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -88,15 +88,15 @@ namespace HexDesk
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
             query.MatchReset+=()=>{
-                Note(LogEvent.Reset);
-                bought.Clear();mutedGear.Clear();BreakHud();hudNote="";restoreGrace=0;
+                ForgetSkin();Note(LogEvent.Reset);
+                bought.Clear();mutedGear.Clear();hudOffers.Clear();BreakHud();hudNote=hudDetails="";restoreGrace=0;
                 focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
                 ClearPortraitIssue();portraitScans=0;portraitNote="";
                 matchWindow=target!=null && target.MatchClient?target.Handle:IntPtr.Zero;matchEnded=false;
                 ResetRounds();
             };
             query.Changed+=()=> {
-                if (!updatingFromScan) { CancelScan();Note(LogEvent.Context,LogReason.Manual); }
+                if (!updatingFromScan) { if(query.Confirmed)ForgetSkin();CancelScan();Note(LogEvent.Context,LogReason.Manual); }
                 UpdateContext();
                 if (page>=0) { RefreshPlan(); SyncPanels(); }
                 if(section!=1)Say(ShortContext());
@@ -297,6 +297,9 @@ namespace HexDesk
         }
         private void RecordOffer(Scene scene)
         {
+            // Only confirmed full offers from the currently authorised match
+            // may help disambiguate icon evidence. Never reuse imported history.
+            if(hudTrusted && automatic)hudOffers.UnionWith(scene.Cards.Select(c=>c.Id));
             bool verifying=Tracking && deferRound;
             if(ledger.Record(verifying?0:query.Round,scene.Cards.Select(c=>c.Id).ToArray(),
                 verifying,clock.ElapsedMilliseconds)) SyncLedger();
@@ -491,6 +494,7 @@ namespace HexDesk
             if (disposing)
             {
                 if(log!=null) { Note(LogEvent.Exit);log.Dispose();log=null; }
+                if(borderRequested){borderRequested=false;borderMode(0);}
                 timer.Dispose();overlay.Dispose();follower.Clear();
             }
             base.Dispose(disposing);

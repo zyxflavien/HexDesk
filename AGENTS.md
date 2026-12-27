@@ -63,4 +63,6 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 
 - **自动接入**　先核对「设置 → 全自动」、暂停状态和目标是否在前台。曾关闭时会留下 `%LOCALAPPDATA%\HexDesk\Automatic.off`。通过界面恢复，勿删除用户偏好或修改安全设置。
 - **选人标签**　分别核对备战席 `benchLabels`、左侧已选 `sidebarLabels`、中央候选 `choiceLabels` 和布局更新 `draftUpdate`，并检查是否切窗、移动或缩放。浮窗可见不代表每一行标签都能显示。
-- **本人英雄**　核对 `selfSource`、`skillSlots`、`selfConflict`。技能缺失时检查 `Desktop/out/assets/skills.bin`，缺少模板仍可用头像。遇到冲突让用户在本局手选，勿降低阈值或猜测结果。
+- **本人英雄**　「选人待核」是皮肤页英雄名与同帧左侧队伍核对后的临时结果，仅在内存中接续一次，不作为已确认身份写入日志。核对 `selfSource`、`skillSlots`、`selfConflict`。技能缺失时检查 `Desktop/out/assets/skills.bin`，缺少模板仍可用头像。遇到冲突让用户在本局手选，勿降低阈值或猜测结果。
+- **底部记卡**　查看 `hudReason`、`hudScanned` 和 `hudChecked`。调用比对不代表已有图标模板，默认安装可以核对已选文字。图标需另按 [DATA.md](DATA.md) 准备。`hudRawHits` 是初步命中数，`hudAmbiguous` 是未能区分的数量，`hudOffered` 是本局候选参考数量。`hudCandidates` 与 `hudVotes` 按顺序对应，`hudAdded` 表示当次实际新增数。撤销的卡本局不会再次自动记入。
+- **捕获黄框**　只在用户主动点击「隐藏捕获黄框」时才向 Windows 申请许可。不要为安装或排查代点。若系统拒绝、缺少应用包身份或权限，保留系统默认提示，勿改系统策略。

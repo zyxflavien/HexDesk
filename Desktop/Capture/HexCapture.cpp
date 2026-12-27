@@ -7,6 +7,8 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Metadata.h>
+#include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -14,6 +16,8 @@
 #include <winrt/Windows.Media.Ocr.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <algorithm>
+#include <atomic>
+#include <new>
 #include <cmath>
 #include <string>
 #include <array>
@@ -35,6 +39,143 @@ struct Apartment {
     Apartment() { init_apartment(apartment_type::multi_threaded); }
     ~Apartment() { uninit_apartment(); }
 };
+
+namespace border {
+using namespace winrt::Windows::Security::Authorization::AppCapabilityAccess;
+using Status=AppCapabilityAccessStatus;
+using winrt::Windows::Foundation::Metadata::ApiInformation;
+using winrt::Windows::Foundation::AsyncStatus;
+enum Result : int { Default=0, Enabled=1, Pending=2, Unsupported=-1, Denied=-2, Capability=-3, Failed=-4 };
+
+// Publish the user's selection and its generation together. A late dialog or
+// a stale session can never resurrect a cleared or superseded selection.
+struct Selection { uint32_t generation; int status; };
+static_assert(sizeof(Selection)==8 && std::atomic<Selection>::is_always_lock_free);
+std::atomic<Selection> current{Selection{0,Default}};
+
+bool valid(Selection expected) noexcept {
+    auto active=current.load();
+    return active.generation==expected.generation && active.status==expected.status;
+}
+void finish(Selection expected,int result) noexcept {
+    current.compare_exchange_strong(expected,Selection{expected.generation,result});
+}
+int failure(HRESULT hr) noexcept {
+    if (hr==HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_PACKAGE) ||
+        hr==HRESULT_FROM_WIN32(APPMODEL_ERROR_NO_APPLICATION)) return Capability;
+    if (hr==E_NOINTERFACE || hr==REGDB_E_CLASSNOTREG || hr==E_NOTIMPL ||
+        hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) return Unsupported;
+    if (hr==E_ACCESSDENIED || hr==E_ABORT || hr==HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
+        hr==HRESULT_FROM_WIN32(ERROR_ACCESS_DISABLED_BY_POLICY)) return Denied;
+    return Failed;
+}
+int translate(Status result,bool click) noexcept {
+    switch (result) {
+    case Status::Allowed: return Enabled;
+    case Status::NotDeclaredByApp: return Capability;
+    case Status::UserPromptRequired: return click ? Denied : Default;
+    case Status::DeniedByUser:
+    case Status::DeniedBySystem: return Denied;
+    default: return Failed;
+    }
+}
+
+struct SystemPermission {
+    bool supported() const {
+        return ApiInformation::IsMethodPresent(L"Windows.Graphics.Capture.GraphicsCaptureAccess",L"RequestAccessAsync") &&
+            ApiInformation::IsWriteablePropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",L"IsBorderRequired") &&
+            GraphicsCaptureSession::IsSupported();
+    }
+    Status check() const {
+        return AppCapability::Create(L"graphicsCaptureWithoutBorder").CheckAccess();
+    }
+    Status request(Selection ticket) const {
+        // Only a new explicit click reaches this API. Do not preflight package
+        // identity or substitute the separate Programmatic capture capability.
+        auto op=GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless);
+        auto limit=GetTickCount64()+120000;
+        while (op.Status()==AsyncStatus::Started) {
+            if (!valid(ticket) || GetTickCount64()>=limit) {
+                op.Cancel();
+                throw hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+            }
+            Sleep(50); // Dedicated to this short-lived thread-pool callback.
+        }
+        if (op.Status()==AsyncStatus::Canceled) return Status::DeniedByUser;
+        return op.GetResults();
+    }
+};
+
+template<class Permission>
+int authorize(Permission const& system,bool click,Selection ticket) noexcept {
+    try {
+        if (!system.supported()) return Unsupported;
+        if (!valid(ticket)) return Default;
+        // Silent restore must not call any request function.
+        return translate(click ? system.request(ticket) : system.check(),click);
+    } catch (hresult_error const& ex) { return failure(ex.code()); }
+    catch (...) { return Failed; }
+}
+
+struct Work { Selection ticket; bool click; HMODULE dll; };
+void CALLBACK run(PTP_CALLBACK_INSTANCE instance,void* context) noexcept {
+    auto job=static_cast<Work*>(context);
+    auto ticket=job->ticket;
+    bool click=job->click;
+    FreeLibraryWhenCallbackReturns(instance,job->dll);
+    delete job;
+    if (!valid(ticket)) return;
+    int result=Failed;
+    try {
+        Apartment apartment;
+        result=authorize(SystemPermission{},click,ticket);
+    } catch (hresult_error const& ex) { result=failure(ex.code()); }
+    catch (...) {}
+    finish(ticket,result);
+}
+bool enqueue(Selection ticket,bool click) noexcept {
+    HMODULE dll{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&current),&dll)) return false;
+    auto job=new(std::nothrow) Work{ticket,click,dll};
+    if (job && TrySubmitThreadpoolCallback(run,job,nullptr)) return true;
+    delete job;
+    FreeLibrary(dll);
+    return false;
+}
+
+template<class Submit>
+int select(int mode,Submit submit) noexcept {
+    Selection before=current.load();
+    if (mode==2) return before.status;
+    if (mode!=0 && mode!=1 && mode!=3) return Failed;
+    for (;;) {
+        if (mode!=0 && (before.status==Pending || before.status==Enabled)) return before.status;
+        Selection next{before.generation+1,mode==0 ? Default : Pending};
+        if (!current.compare_exchange_weak(before,next)) continue;
+        if (mode==0) return Default;
+        if (!submit(next,mode==1)) finish(next,Failed);
+        return current.load().status;
+    }
+}
+
+// false means discard the modified, unstarted session and use a brand new
+// default session. In particular, a throwing setter may have changed state.
+template<class Session>
+bool configure(Session const& session,Selection ticket) noexcept {
+    if (!valid(ticket)) return false;
+    if (ticket.status!=Enabled) return true;
+    try {
+        auto v3=session.template try_as<IGraphicsCaptureSession3>();
+        if (!v3) { finish(ticket,Unsupported); return false; }
+        v3.IsBorderRequired(false);
+        if (v3.IsBorderRequired()) { finish(ticket,Denied); return false; }
+        return valid(ticket);
+    } catch (hresult_error const& ex) { finish(ticket,failure(ex.code())); }
+    catch (...) { finish(ticket,Failed); }
+    return false;
+}
+}
 struct PhysicalPixels {
     DPI_AWARENESS_CONTEXT old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ~PhysicalPixels() { if (old) SetThreadDpiAwarenessContext(old); }
@@ -88,7 +229,7 @@ struct Target {
             && _wcsicmp(name,L"WorkerW") && _wcsicmp(name,L"Shell_TrayWnd")
             && _wcsicmp(name,L"Shell_SecondaryTrayWnd"), L"不能捕获桌面或系统外壳。");
         DWORD hidden{};
-        require(IsWindowVisible(hwnd) && !IsIconic(hwnd)
+        require(GetForegroundWindow()==hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd)
             && SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,&hidden,sizeof hidden)) && !hidden,
             L"窗口不可见或已最小化，请还原后重试。");
     }
@@ -167,29 +308,42 @@ Buffer capture(Target const& target, int& w, int& h, ULONGLONG deadline) {
     auto size = item.Size();
     validateSize(size.Width,size.Height);
     auto region = target.crop(size.Width,size.Height);
-    auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(gpu.projected,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
-    ScopedClose<Direct3D11CaptureFramePool> closePool{pool};
-    auto session = pool.CreateCaptureSession(item);
-    ScopedClose<GraphicsCaptureSession> closeSession{session};
-    if (auto v2 = session.try_as<IGraphicsCaptureSession2>()) v2.IsCursorCaptureEnabled(false);
-    if (auto v6 = session.try_as<IGraphicsCaptureSession6>()) v6.IncludeSecondaryWindows(false);
-    checkTime(deadline);
-    target.verify();
-    session.StartCapture();
     auto limit = std::min(deadline,GetTickCount64()+1800);
-    while (GetTickCount64() < limit) {
-        auto frame = pool.TryGetNextFrame();
-        if (!frame) { Sleep(10); continue; }
-        ScopedClose<Direct3D11CaptureFrame> closeFrame{frame};
+    for (int attempt=0;attempt<2 && GetTickCount64()<limit;++attempt) {
+        auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(gpu.projected,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+        ScopedClose<Direct3D11CaptureFramePool> closePool{pool};
+        auto session = pool.CreateCaptureSession(item);
+        ScopedClose<GraphicsCaptureSession> closeSession{session};
+        if (auto v2 = session.try_as<IGraphicsCaptureSession2>()) v2.IsCursorCaptureEnabled(false);
+        if (auto v6 = session.try_as<IGraphicsCaptureSession6>()) v6.IncludeSecondaryWindows(false);
+        auto ticket=border::current.load();
+        bool optional=attempt==0 && ticket.status==border::Enabled;
+        if (optional && !border::configure(session,ticket)) continue;
+        checkTime(deadline);
         target.verify();
-        auto actual = frame.ContentSize();
-        require(actual.Width == size.Width && actual.Height == size.Height,L"窗口尺寸变化，请重试。");
-        auto current = target.crop(size.Width,size.Height);
-        require(EqualRect(&region,&current),L"客户区尺寸变化，请重试。");
-        w = region.right-region.left;
-        h = region.bottom-region.top;
-        return pixels(gpu,frame,region,limit);
+        if (optional && !border::valid(ticket)) continue;
+        try { session.StartCapture(); }
+        catch (hresult_error const& ex) {
+            if (optional) border::finish(ticket,border::failure(ex.code()));
+            throw; // never retry an actual capture failure
+        }
+        while (GetTickCount64() < limit) {
+            target.verify();
+            if (optional && !border::valid(ticket)) break;
+            auto frame = pool.TryGetNextFrame();
+            if (!frame) { Sleep(10); continue; }
+            ScopedClose<Direct3D11CaptureFrame> closeFrame{frame};
+            target.verify();
+            auto actual = frame.ContentSize();
+            require(actual.Width == size.Width && actual.Height == size.Height,L"窗口尺寸变化，请重试。");
+            auto current = target.crop(size.Width,size.Height);
+            require(EqualRect(&region,&current),L"客户区尺寸变化，请重试。");
+            w = region.right-region.left;
+            h = region.bottom-region.top;
+            return pixels(gpu,frame,region,limit);
+        }
+        break; // an in-flight cancellation drops this frame, never recaptures
     }
     throw L"没有收到 GPU 帧，请检查窗口状态与捕获权限。";
 }
@@ -788,6 +942,84 @@ void descriptions(OcrEngine const& engine,Buffer const& image,int w,int h,
     }
 }
 
+// Read small lock-screen captions in isolation. Keep these alternate
+// exposures out of the roster, card and inventory text collections.
+void lockCaptions(OcrEngine const& engine, Buffer const& bgra,int w,int h,
+                  std::vector<TextBox> const& lines,LineSink emit,ULONGLONG deadline) {
+    if (h<480 || w<1.70*h || w>1.86*h || GetTickCount64()+400>=deadline) return;
+    bool skin=false;
+    int side=0;
+    for (auto const& line : lines) {
+        double x=(line.x+line.w*.5)/w, y=(line.y+line.h*.5)/h;
+        if (line.x>.077*w && line.x<.13*w && y>.14 && y<.66 && line.h<.04*h) ++side;
+        if (x<.40 || x>.60) continue;
+        auto t=line.text;
+        t.erase(std::remove(t.begin(),t.end(),L' '),t.end());
+        if ((y<.31 && t.find(L"皮肤")!=std::wstring::npos) ||
+            (y>.81 && y<.95 && t.find(L"技能")!=std::wstring::npos) ||
+            (y>.686 && y<.725 && std::count(t.begin(),t.end(),L'0')>=4)) skin=true;
+    }
+    if (!skin || side<2) return;
+    // The title often has three runs (skin, champion, edition).
+    // Remove the runs' neighbouring glyphs before recognizing the individual captions.
+    const int left=w*32/100, top=h*64/100, width=w*36/100, height=h*47/1000;
+    struct Span { int x,width; };
+    std::vector<Span> spans;
+    auto lum=[&](int x,int y) {
+        auto p=bgra.data()+((top+y)*w+left+x)*4;
+        return (p[2]+2*p[1]+p[0])/4;
+    };
+    int last=-1;
+    for(int x=0;x<width;x++) {
+        int count=0;
+        for(int y=height/5;y<height*4/5;y++) if(lum(x,y)>120) ++count;
+        if(count<std::max(1,height/20)) continue;
+        if(last<0 || x-last>std::max(3,h*45/10000)) spans.push_back({x,1});
+        else spans.back().width=x+1-spans.back().x;
+        last=x;
+    }
+    spans.erase(std::remove_if(spans.begin(),spans.end(),[&](Span s){
+        return s.width<h*.042 || s.width>h*.25;
+    }),spans.end());
+    if(spans.empty() || spans.size()>4) return;
+    constexpr int ow=560,row=84;
+    bool large=h>=1700;
+    int n=large?9:10;
+    int oh=int(spans.size())*row*n;
+    if(UINT(oh)>OcrEngine::MaxImageDimension()) return;
+    Buffer composite(ow*oh*4);
+    composite.Length(composite.Capacity());
+    memset(composite.data(),255,composite.Length());
+    for(int j=0;j<int(spans.size());++j) {
+        auto s=spans[j];
+        Buffer part(s.width*height*4);
+        part.Length(part.Capacity());
+        for(int y=0;y<height;y++)
+            memcpy(part.data()+y*s.width*4,bgra.data()+((top+y)*w+left+s.x)*4,s.width*4);
+        for(int k=0;k<n;k++) {
+            int sh=large?44+k*4:48+(k%5)*7,sw=s.width*sh/height;
+            int cols=std::max(1,int(s.width/(.0278*h)+.5)),gap=large?2+k%4:k<5?3:6;
+            if(sw+gap*(cols-1)>ow) continue;
+            auto scaled=resizePixels(part,s.width,height,sw,sh);
+            for(int y=0;y<sh;y++)for(int x=0;x<sw;x++) {
+                auto p=scaled.data()+(y*sw+x)*4;
+                auto dst=composite.data()+(((j*n+k)*row+(row-sh)/2+y)*ow+(ow-sw-gap*(cols-1))/2+x+gap*std::clamp(((x+(large?0:k<5?1:-1))*cols/sw),0,cols-1))*4;
+                int v=(p[2]+2*p[1]+p[0])/4;
+                int ink=large?(k%3==0?v:std::clamp((v-110-(k%3)*15)*3+128,0,255)):
+                    (k%2?v:std::clamp((v-136)*4+128,0,255));
+                dst[0]=dst[1]=dst[2]=BYTE(255-ink);
+            }
+        }
+    }
+    auto extra=boxes(readText(engine,composite,ow,oh,deadline),ow,oh,ow,oh);
+    for(auto& line:extra) {
+        int i=line.y/row,j=i/n;
+        if (j>=int(spans.size()) || line.y+line.h>(i+1)*row ||
+            line.h<row/5 || line.text.size()>36) continue;
+        auto s=spans[j];
+        emit(line.text.c_str(),left+s.x,-1-top,s.width,height);
+    }
+}
 void recognize(Buffer const& bgra, int w, int h, LineSink emit, ULONGLONG deadline) {
     auto p = bgra.data();
     auto n = bgra.Length();
@@ -829,6 +1061,9 @@ void recognize(Buffer const& bgra, int w, int h, LineSink emit, ULONGLONG deadli
     try { sideLabels(engine,bgra,w,h,lines,deadline); }
     catch (hresult_error const&) {} // Optional refinement must not discard a valid main pass.
     for (auto const& line:lines) emit(line.text.c_str(),line.x,line.y,line.w,line.h);
+    try { if(!layout.row.count) lockCaptions(engine,bgra,w,h,lines,emit,deadline); }
+    catch (hresult_error const&) {}
+    catch (const wchar_t*) {}
     try { descriptions(engine,bgra,w,h,lines,emit,deadline,layout); }
     catch (hresult_error const&) {}
     catch (const wchar_t*) {} // Optional description OCR never invalidates titles.
@@ -846,6 +1081,10 @@ std::wstring diagnostics() {
     } catch (...) { s+=L" · 简体中文 OCR 不可用"; }
     return s;
 }
+}
+
+extern "C" __declspec(dllexport) int __stdcall HexBorderMode(int mode) noexcept {
+    return border::select(mode,border::enqueue);
 }
 
 extern "C" __declspec(dllexport) int __cdecl HexReadV2(

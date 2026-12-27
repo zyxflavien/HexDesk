@@ -26,6 +26,10 @@ namespace HexDesk
             internal DateTime Time;
             internal string Kind, Outcome, Mode, Layer, Reason, Bench, Choice, Sidebar, Source,Identity;
             internal int SkillSlots, Hits;
+            internal string Hud;
+            internal int HudRaw,HudAmbiguous,HudEvidence,HudAdded,HudText;
+            internal int[] HudCandidates;
+            internal bool HudScanned;
             internal int Hero, Round, Ms, Flags, Layout, BenchLabels, ChoiceLabels, SidebarLabels, SidebarCandidates, SidebarHeld, Index, Section, Changed;
             internal int[] Cards, Held, Choices, Slots;
             internal bool Approximate, BreakAfter, Dropped;
@@ -65,6 +69,15 @@ namespace HexDesk
             {"Stabilized","短时补稳"},{"Held","短暂保留"},{"Rechecking","三选一重新复核"},
             {"NoSidebar","无可靠左侧位置"},{"NoChoiceRow","未确认三选一"},{"NoData","无统计"},{"Obstructed","受遮挡"},
             {"Layout","布局不符"},{"Conflict","识别冲突"},{"Unconfirmed","待确认"}
+        };
+        private static readonly Dictionary<string,string> Inventory=new Dictionary<string,string> {
+            {"Off","底部识别已关"},{"NotAutomatic","仅自动模式核对"},{"Untrusted","对局未核验"},
+            {"NoHero","等待确认本人"},{"Restore","等待重连确认"},{"Throttled","未到复核间隔"},
+            {"Foreground","前台或窗口状态变化"},{"Offer","选卡或提示遮挡"},{"Shop","商店暂停"},
+            {"OtherScene","场景不明确"},{"Blank","画面未读清"},{"MissingPixels","无有效帧"},
+            {"Failed","图标核对异常"},{"Ambiguous","图标难区分"},{"NoHit","未匹配卡片"},
+            {"Confirming","复核中"},{"Confirmed","已记入"},{"AlreadyHeld","已有记录"},
+            {"Ignored","手动撤销优先"},{"Limit","超过六张"}
         };
         private static readonly Dictionary<string,string> Sources=new Dictionary<string,string> {
             {"None","证据不足"},{"Conflict","头像与技能冲突"},{"Portrait","头像"},{"Skills","技能"},
@@ -131,6 +144,10 @@ namespace HexDesk
                 Reason=Code(d,"reason",Reasons), Outcome=Code(d,"result",Reasons), Mode=Code(d,"mode",Modes),
                 Hero=Number(d,"hero",int.MaxValue), Round=Number(d,"round",4), Layout=Number(d,"layout",4),
                 Changed=Number(d,"changedMask",15),
+                Hud=Code(d,"hudReason",Inventory),HudScanned=Flag(d,"hudScanned",true),
+                HudRaw=Number(d,"hudRawHits",64),HudAmbiguous=Number(d,"hudAmbiguous",64),
+                HudCandidates=Ids(d,"hudCandidates",6),HudText=Number(d,"hudTextCount",6),
+                HudEvidence=Number(d,"hudEvidence",3),HudAdded=Number(d,"hudAdded",6),
                 Source=Code(d,"selfSource",Sources),Identity=Code(d,"identity",Sources),
                 SkillSlots=Number(d,"skillSlots",4),Hits=Number(d,"hits",3),
                 Sidebar=Code(d,"sidebarReason",Draft), SidebarLabels=Number(d,"sidebarLabels",5,-1),
@@ -589,6 +606,12 @@ namespace HexDesk
             return e.Layer!="" ? "浮窗 "+e.Layer : "未记录浮窗状态";
         }
 
+        private static string InventoryDetail(Entry e)
+        {
+            if(e.Hud=="")return "";
+            return "底部  "+Inventory[e.Hud]+(e.HudScanned?"  ·  图标 "+e.HudRaw+"  ·  复核 "+e.HudEvidence+
+                "/3  ·  记入 "+e.HudAdded:"");
+        }
         private static string Evidence(Entry e)
         {
             if(e.Source=="")return "";
@@ -612,6 +635,11 @@ namespace HexDesk
                 HeroName(e)+(e.Round==0 ? "" : "  第 "+e.Round+" 轮")};
             if (e.Hero>0 && e.Identity!="") lines.Add("本人来源  "+Sources[e.Identity]);
             if (e.Source!="") lines.Add(Evidence(e));
+            if(e.Hud!="")
+            {
+                lines.Add(InventoryDetail(e));
+                if(e.HudScanned)lines.Add("候选 "+e.HudCandidates.Length+"，待区分 "+e.HudAmbiguous+"，文字 "+e.HudText);
+            }
             if (e.Ms>=0) lines.Add("识别耗时 "+e.Ms+" 毫秒");
             if (e.Layer!="") lines.Add("浮窗 "+e.Layer);
             if (e.Reason!="") lines.Add("原因  "+Reasons[e.Reason]);
@@ -729,6 +757,7 @@ namespace HexDesk
             else if ((entry.Flags&NoLabel)!=0 || entry.Cards.Length>0) explanation=Summary(entry);
             else if ((entry.Flags&OutOfFocus)!=0) explanation="目标窗口未在前台。无法判断玩家操作。";
             else if ((entry.Flags&Miss)!=0) explanation="识别证据不足，无法确认完整卡面。";
+            else if (entry.Hud!="" && (entry.HudScanned || entry.Outcome=="NoOffer")) explanation=InventoryDetail(entry);
             else if (entry.Kind=="Scan" && entry.Outcome=="NoOffer") explanation="本次未检测到候选，不计为识别不全。";
             else if ((entry.Flags&Slow)!=0) explanation="识别耗时达到 1 秒，不代表游戏帧率。";
             else explanation="仅显示当时记录到的状态。";
