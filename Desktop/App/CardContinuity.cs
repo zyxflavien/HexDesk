@@ -131,6 +131,8 @@ namespace HexDesk
             expiry=0;
             if (holdMisses>=1 || cards==null || geometryOnly || !Current(source,bounds,now) ||
                 f==null || !string.IsNullOrEmpty(f.Error) || f.Width!=bounds.Width || f.Height!=bounds.Height ||
+                (f.CardLayout!=0 && f.CardLayout!=layout) ||
+                (f.IconScores!=null && f.IconScores.Keys.Any(k=>k/10!=layout || k%10>=layout)) ||
                 !Ambiguous(scene) || !VisionService.SafeRefresh(f)) return false;
             var known=Labels();
             if (f.Lines!=null)
@@ -139,6 +141,8 @@ namespace HexDesk
                 {
                     if (line==null || string.IsNullOrEmpty(line.Text)) continue;
                     string token=Key(line.Text);
+                    if (token.Contains("选择皮肤") || token.Contains("皮肤选择") || token.Contains("选择你的皮肤") ||
+                        token.Contains("更换皮肤") || token=="已锁定" || token=="调整符文") return false;
                     if (token.Length>0 && known.Contains(token) &&
                         (currentLabels==null || !currentLabels.Contains(token))) return false;
                 }
