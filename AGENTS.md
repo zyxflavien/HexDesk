@@ -55,6 +55,7 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 - **失败时**　核对 `out/database` 下的 `meta.json`、`all`、`high` 和 `out/updater` 是否齐备，再检查程序同目录配置、说明与 x64 的 `HexCapture.dll`。不要用旧版单分段文件补缺。只报告必要且脱敏的信息。
 - **通过后**　给用户实际 EXE 路径和一句操作说明「每次打开海斗助手，在本局右上角点开始识别，再切回英雄联盟」。默认启动暂停，不要代点开始、确认授权或改变设置。安装检查不验证显卡捕获、简体中文 OCR 或实际对局。不要声称实战已验证。
 - **隐私**　安装无需启动游戏、绑定窗口、抓图或读取战绩。不要上传画面、日志、用户目录、凭据、缓存、生成文件或编译产物。不得注入、读取游戏内存或模拟游戏输入。
+- **点击辅助记卡**　默认关闭，独立偏好为 %LOCALAPPDATA%\HexDesk\ClickPick.public.on。由用户在「设置」主动开启或关闭。不要代写标记、读取输入或用实际点击验证安装。
 
 ## 在用户本机排查识别问题
 
@@ -65,6 +66,7 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 - **自动接入**　先核对「设置 → 全自动」、暂停状态和目标是否在前台。曾关闭时会留下 `%LOCALAPPDATA%\HexDesk\Automatic.off`。通过界面恢复，勿删除用户偏好或修改安全设置。
 - **选人标签**　分别核对备战席 `benchLabels`、左侧已选 `sidebarLabels`、中央候选 `choiceLabels` 和布局更新 `draftUpdate`，并检查是否切窗、移动或缩放。浮窗可见不代表每一行标签都能显示。
 - **本人英雄**　「选人待核」是皮肤页英雄名与同帧左侧队伍核对后的临时结果，仅在内存中接续一次，不作为已确认身份写入日志。核对 `selfSource`、`skillSlots`、`selfConflict`。技能缺失时检查 `Desktop/out/assets/skills.bin`，缺少模板仍可用头像。遇到冲突让用户在本局手选，勿降低阈值或猜测结果。
+- **点击复核**　开启后仅在已核验的前台对局、身份轮次明确且卡面完整时短暂检查左键。实时日志的 `pickCheck` 为固定状态。`PlayConfirmed` 表示返回战斗后确认，`InventoryConfirmed` 表示由持有标记或底部识别确认。其他状态不能证明用户点过哪张卡。不要收集点击、位置或轨迹。
 - **底部记卡**　查看 `hudReason`、`hudScanned` 和 `hudChecked`。调用比对不代表已有图标模板，默认安装可以核对已选文字。图标需另按 [DATA.md](DATA.md) 准备。`hudRawHits` 是初步命中数，`hudAmbiguous` 是未能区分的数量，`hudOffered` 是本局候选参考数量。`hudCandidates` 与 `hudVotes` 按顺序对应，`hudAdded` 表示当次实际新增数。撤销的卡本局不会再次自动记入。
 - **捕获黄框**　隐藏偏好默认开。用户主动开始识别或识别中开启该选项时，系统可能要求授权。关闭偏好保存在 `%LOCALAPPDATA%\HexDesk\Border.off`。不要代点、删文件或修改系统策略。
 - **自动复盘**　默认开，独立于实时日志，只保存在 `%LOCALAPPDATA%\HexDesk\Matches`。关闭标记为 `%LOCALAPPDATA%\HexDesk\AutoArchive.off`。安装和检查无需读取这两个位置。用户可在复盘页手动更正、补记和删除。

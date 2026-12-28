@@ -662,6 +662,7 @@ namespace HexDesk
 
         private void ResetRounds()
         {
+            ResetClick();
             stableDeal=Array.Empty<int>();deferRound=false;
             tracker.Reset();
             seeded=false;
@@ -677,6 +678,7 @@ namespace HexDesk
         }
         private void InterruptRounds()
         {
+            ResetClick();
             ResetOutcome();clientResult.Reset();
             // The old frame is no longer usable. Retain the match, not its live candidates.
             liveStage="";provisional=Array.Empty<int>();visibleHeroes=Array.Empty<int>();
@@ -686,6 +688,7 @@ namespace HexDesk
         }
         private void ChooseRound(int round)
         {
+            ResetClick();
             stableDeal=Array.Empty<int>();deferRound=false;
             ledger.Interrupt();journal?.Interrupt();
             autoRounds=round!=0;
@@ -880,6 +883,7 @@ namespace HexDesk
         }
         private void ConfirmColumn(int slot)
         {
+            ResetClick();
             if (slot<0 || slot>=registeredColumns || !OfferCurrent()) {ReleaseOffer();return;}
             if (busy || pending!=0) {State("正在识别，请在卡面稳定后重试，或在对比页手选。");return;}
             // Explicit intent only. Re-read all columns and the same foreground client.
@@ -938,6 +942,7 @@ namespace HexDesk
         }
         private void CancelScan()
         {
+            ResetClick();
             ResetOutcome();clientResult.Reset();
             ClearPortraitIssue();ForgetEvidence();BreakHud();hudNote=hudDetails="";offerProbes=0;
             gaps.Reset();generation++;
@@ -957,6 +962,7 @@ namespace HexDesk
         {
             archiveEnabled=AutoArchive.Enabled;ArchiveHint();
             if(string.IsNullOrEmpty(settings) || !Path.IsPathRooted(settings))return;
+            ReadClickSetting(settings);
             ReadBorderPreference(settings);
             discoveryOff=Path.Combine(settings,"Automatic.off");
             try
@@ -1357,6 +1363,7 @@ namespace HexDesk
         }
         private void RequestOnce()
         {
+            ResetClick();
             if (target==null) { State("请先连接游戏窗口。"); return; }
             StartRecognition();
             pending=clock.ElapsedMilliseconds+12000;
@@ -1485,7 +1492,7 @@ namespace HexDesk
             // discovery tick. A zero probe never starts a capture.
             if(managedStage!=0 && !TrustedFront(target,bounds))
             {
-                verifiedFront=false;clientResult.Reset();HideOverlay(LogReason.Blur);return;
+                verifiedFront=false;ResetClick();clientResult.Reset();HideOverlay(LogReason.Blur);return;
             }
             bool manual=pending!=0;
             pending=0;
@@ -1594,6 +1601,12 @@ namespace HexDesk
             var selected=target;
             bool imported=file!=null;
             int recordEpoch=archiveEpoch;
+            // The serial worker consumes all outstanding wakeups. A new
+            // request made while this worker is in flight survives until finally.
+            int clickTicket=clickEpoch;
+            clickQueued=false;
+            PickCheck pickStatus=PickCheck.None;
+            if(imported || manual || confirmSlot>=0)ResetClick();
             bool archivePartial=archiveEnabled && !imported && inFront && selected!=null &&
                 !selected.Synthetic && selected.MatchClient && managedStage!=1;
             bool followingDraft=!imported && automatic && show && overlay.Visible && lastBounds==requested &&
@@ -1799,7 +1812,17 @@ namespace HexDesk
                 {
                     ObserveHud(f,scene,currentBounds,requestHud,clock.ElapsedMilliseconds);
                     if (requestSelf) ObserveSelf(f,scene,currentBounds,clock.ElapsedMilliseconds);
+                    // Resolve returning HUD against the clicked round, after the
+                    // independent inventory pass. Arm a new deal only after its
+                    // own round is settled. Each frame reaches the detector once.
+                    bool clickFrame=!manual && confirmSlot<0 && !clientOnly && version==generation && clickTicket==clickEpoch;
+                    if(clickFrame && scene.Cards.Count==0)
+                        pickStatus=ObserveClick(f,scene,response.pair??response.archivePair,currentBounds,start);
                     ObserveRound(f,scene,clock.ElapsedMilliseconds,currentBounds);
+                    if(clickWindow!=null && !SameClickSession())ResetClick();
+                    if(clickFrame && scene.Cards.Count!=0 && version==generation && clickTicket==clickEpoch)
+                        pickStatus=ObserveClick(f,scene,response.pair??response.archivePair,currentBounds,start);
+                    if(!manual && confirmSlot<0 && !clientOnly && f.HudAdded>0)pickStatus=PickCheck.InventoryConfirmed;
                     bool full=ObserveDeal(f,scene,response.pair,currentBounds,clock.ElapsedMilliseconds,start);
                     if(full && !(Tracking && tracker.Hint.Contains("冲突")))RecordOffer(scene);
                     else if(!full && verifiedBirth!=0)
@@ -1942,7 +1965,7 @@ namespace HexDesk
             }
             finally
             {
-                if(accepted==null || version!=generation)ResetOutcome();
+                if(accepted==null || version!=generation){ResetClick();ResetOutcome();}
                 else delay=OutcomeDelay(delay);
                 verifiedBirth=0;archiveFrame=processingFrame=false;
                 busy=false;
@@ -1958,6 +1981,8 @@ namespace HexDesk
                     if(automatic && accepted!=null && accepted.HudState==InventoryState.Confirming)
                         delay=Math.Min(delay,850);
                     delay=InventoryDelay(accepted,delay);
+                    if(clickWindow!=null && (intent.Pending || intent.Armed))
+                        delay=Math.Min(delay,intent.Pending || intent.RefreshPending?CardContinuity.RetryMs:CardContinuity.PollMs);
                     long finished=clock.ElapsedMilliseconds;
                     if(automatic && accepted!=null && !imported && !selected.Synthetic)
                     {
@@ -1976,12 +2001,14 @@ namespace HexDesk
                         expires-finished<=CardContinuity.PartialMs &&
                         continuity.Current(selected,requested,finished))
                         delay=PartialRest(delay);
+                    if(clickQueued && clickWindow!=null && (intent.Armed || intent.Pending))
+                        delay=Math.Min(delay,90);
                     next=finished+delay;
                 }
                 if(!closing && logTicket!=0)
                 {
                     try { LogScan(logTicket,mode,accepted,observed,outcome,requested,start,
-                        automatic && version==generation?delay:0,beforeDraft); }
+                        automatic && version==generation?delay:0,beforeDraft,pickStatus); }
                     catch(Exception) { Note(LogEvent.Scan,LogReason.Fault); }
                 }
             }
@@ -2059,6 +2086,7 @@ namespace HexDesk
         }
         private void StartMonitoringUI()
         {
+            clickTimer.Tick+=(s,e)=>SampleClick();
             timer.Tick+=(s,e)=>Tick();
             timer.Start();
         }

@@ -9,6 +9,9 @@ namespace HexDesk
     public sealed class Hero
     {
         public int Id, Count;
+        // ARAMKit champion ranking for this segment. Older snapshots omit both.
+        public int Rank;
+        public string Tier = "";
         public string Name = "", Title = "", Alias = "";
         public double Win, Pick;
     }

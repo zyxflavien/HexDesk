@@ -181,7 +181,8 @@ def page(detail, hid, total, catalog, convert):
     count = stats["sampleCount"]
     check(abs(count / total - stats["pickRate"]) <= .0000500001, "英雄场次与分段选取率不符")
     riot = heroes[hid]
-    hero = dict(id=hid, name=riot["title"], title=riot["name"], rank=champ["rank"], **stats)
+    hero = dict(id=hid, name=riot["title"], title=riot["name"],
+                rank=champ["rank"], tier=champ["tier"], **stats)
     aug = detail["augments"]
     overall = ranked(aug["all"], cards, count)
     known = {row["id"] for row in overall}
@@ -228,15 +229,18 @@ def compile_mode(root, raw, meta, mode, catalog, convert):
     (assets/"book.bin").write_bytes(data)
     totals = akarsenal.build(meta,CATALOG,ranked_heroes,cards,items,pages,root/mode/"arsenal")
     print(mode,dict(counts),dict(totals),flush=True)
+    # Keep HEXBOOK2 unchanged for older clients. Bind optional hero ranks
+    # to the existing SHA-256 of this segment's book payload.
+    return dict(payload=data[8:40].hex(),
+                rows=[[h["id"], h["rank"], h["tier"]] for h in roster])
 
 
 def publish(dest, raw, meta, catalog, convert):
     with tempfile.TemporaryDirectory(dir=dest.parent,prefix=".ak-build-") as tmp:
         stage = Path(tmp)/"data"
-        for mode in MODES:
-            compile_mode(stage,raw,meta,mode,catalog,convert)
+        ranks = {mode: compile_mode(stage,raw,meta,mode,catalog,convert) for mode in MODES}
         files = {f.relative_to(stage).as_posix():digest(f) for f in sorted(stage.rglob("*")) if f.is_file()}
-        info = dict(meta,files=files)
+        info = dict(meta,files=files,heroRanks=ranks)
         (stage/"meta.json").write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding="utf-8")
         check_destination(dest)
         if dest.exists():

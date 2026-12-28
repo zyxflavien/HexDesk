@@ -314,6 +314,8 @@ namespace HexDesk
             sort.SelectedIndexChanged += delegate { BuildPool(); };
             pool.Columns[0].DefaultCellStyle.Padding = new Padding(U(33),0,0,0);
             pool.CellPainting += PaintHero;
+            pool.CellPainting += PaintRate;
+            bench.CellPainting += PaintRate;
             pool.CellDoubleClick += (s,e) => { if (e.RowIndex >= 0) Pin(); };
             bench.CellDoubleClick += (s,e) => { if (e.RowIndex >= 0) Request(bench); };
             bench.SelectionChanged += delegate { if (!rebuilding) PreviewPick(); };
@@ -321,6 +323,17 @@ namespace HexDesk
         }
 
         static string Rate(double value) { return (100 * value).ToString("0.0") + "%"; }
+
+        void PaintRate(object sender, DataGridViewCellPaintingEventArgs e)
+        {
+            var grid=(DataGridView)sender;
+            if(e.RowIndex<0 || e.ColumnIndex!=(grid==pool?1:2) || !(grid.Rows[e.RowIndex].Tag is int id))return;
+            if(!heroes.TryGetValue(id,out var h) || !HeroStanding.Has(h))return;
+            e.PaintBackground(e.CellBounds,true);
+            var box=Rectangle.Inflate(e.CellBounds,-U(2),-U(1));
+            HeroStanding.Draw(e.Graphics,h,Rate(h.Win),box,U(14),Color.FromArgb(116,235,213),Muted,box.Width<U(69));
+            e.Handled=true;
+        }
 
         void PaintHero(object sender, DataGridViewCellPaintingEventArgs e)
         {
@@ -353,7 +366,7 @@ namespace HexDesk
             pool.Rows.Clear();
             foreach (var h in ordered)
             {
-                var row = pool.Rows[pool.Rows.Add(h.Name,Rate(h.Win),Rate(h.Pick),h.Count.ToString("N0"))];
+                var row = pool.Rows[pool.Rows.Add(h.Name,HeroStanding.Label(h,Rate(h.Win)),Rate(h.Pick),h.Count.ToString("N0"))];
                 row.Tag = h.Id;
                 row.Cells[0].ToolTipText = h.Title + " · " + h.Alias;
             }
@@ -370,7 +383,7 @@ namespace HexDesk
             {
                 string source = manual.Contains(h.Id) ? "手选" : "可见";
                 string count = h.Count < 10000 ? h.Count.ToString("N0") : (h.Count / 10000.0).ToString("0.#") + "万";
-                var row = bench.Rows[bench.Rows.Add(h.Name,source,Rate(h.Win),Rate(h.Pick),count)];
+                var row = bench.Rows[bench.Rows.Add(h.Name,source,HeroStanding.Label(h,Rate(h.Win)),Rate(h.Pick),count)];
                 row.Cells[4].ToolTipText = h.Count.ToString("N0") + " 场";
                 row.Tag = h.Id;
                 if (select == h.Id) bench.CurrentCell = row.Cells[0];

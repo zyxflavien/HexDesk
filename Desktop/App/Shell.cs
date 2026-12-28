@@ -304,7 +304,7 @@ namespace HexDesk
                     g.DrawLines(p,new[]{new Point(D(23),D(32)),new Point(D(33),D(27)),new Point(D(41),D(32)),new Point(D(51),D(26))});
                 }
                 Fill(g,Gold,new Rectangle(D(35),D(19),D(5),D(5)));
-                Write(g,"2.1.10",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
+                Write(g,"2.1.12",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
             };
         }
         private void SetUpPreferences()
@@ -324,39 +324,43 @@ namespace HexDesk
             pauseButton=Btn(active,"暂停识别",PauseFromHome);Put(pauseButton,597,22,139,44);
             pauseButton.BackColor=Selected;pauseButton.ForeColor=Mint;
             var rows=Add(preferences,new Canvas());
-            const int row=54;
-            Put(rows,0,150,760,row*6);
+            const int row=46;
+            Put(rows,0,150,760,row*7);
             rows.Paint+=(s,e)=>{
-                for(int i=1;i<6;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(row*i),rows.Width-D(48),Math.Max(1,D(1))));
+                for(int i=1;i<7;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(row*i),rows.Width-D(48),Math.Max(1,D(1))));
             };
-            string[] name={"全自动","自动复盘","实时日志","隐藏捕获黄框","自动更新数据","界面大小"};
-            string[] desc={"开始识别后，自动连接选人和对局。每次打开助手都先暂停。","","","","","只调整助手窗口，不改变游戏和浮窗。"};
+            string[] name={"全自动","点击辅助记卡","自动复盘","实时日志","隐藏捕获黄框","自动更新数据","界面大小"};
+            string[] desc={"开始识别后，自动连接选人和对局。每次打开助手都先暂停。","","","","","","只调整助手窗口，不改变游戏和浮窗。"};
             for(int i=0;i<name.Length;i++)
             {
                 int top=i*row;
-                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+2,320,26);
+                Put(Caption(rows,name[i],Ink.Text,16,true),24,top,320,24);
                 var hint=Caption(rows,desc[i],Soft,13);
-                Put(hint,24,top+27,i==5?425:575,24);
-                if(i==1)archiveHint=hint;
-                if(i==2)logHint=hint;
-                if(i==3)borderHint=hint;
-                if(i==4)autoHint=hint;
+                Put(hint,24,top+23,i==6?425:575,22);
+                if(i==1)clickHint=hint;
+                if(i==2)archiveHint=hint;
+                if(i==3)logHint=hint;
+                if(i==4)borderHint=hint;
+                if(i==5)autoHint=hint;
             }
-            Add(rows,discoveryButton);Put(discoveryButton,618,5,121,44);
+            Add(rows,discoveryButton);Put(discoveryButton,618,2,121,42);
+            clickSwitch=Add(rows,new ShellButton("",ToggleClickAssist){Toggle=()=>clickEnabled,AccessibleName="点击辅助记卡"});
+            Put(clickSwitch,618,row+2,121,42);
+            UpdateClickSetting();
             archiveSwitch=Add(rows,new ShellButton("",ToggleArchive){Toggle=()=>archiveEnabled,AccessibleName="自动复盘"});
-            Put(archiveSwitch,618,row+5,121,44);
+            Put(archiveSwitch,618,row*2+2,121,42);
             ArchiveHint();
-            Add(rows,logSwitch);Put(logSwitch,618,row*2+5,121,44);
+            Add(rows,logSwitch);Put(logSwitch,618,row*3+2,121,42);
             borderSwitch=new ShellButton("隐藏捕获黄框 · 关",ToggleBorder){Toggle=()=>preferBorderless};
             borderSwitch.AccessibleName="隐藏捕获黄框";
-            Add(rows,borderSwitch);Put(borderSwitch,618,row*3+5,121,44);
+            Add(rows,borderSwitch);Put(borderSwitch,618,row*4+2,121,42);
             ApplyBorder(0);
             autoData=Add(rows,new ShellButton("自动更新数据",ToggleAutoData){Toggle=()=>AkStore.AutoEnabled,AccessibleName="自动更新数据"});
-            Put(autoData,618,row*4+5,121,44);
+            Put(autoData,618,row*5+2,121,42);
             for(int i=0;i<zoom.Length;i++)
             {
                 Add(rows,zoom[i]);
-                Put(zoom[i],504+i*78,row*5+8,75,39);
+                Put(zoom[i],504+i*78,row*6+4,75,38);
             }
             advancedButton=Btn(preferences,"识别与排障   ›",()=>SwitchPage(12));
             Put(advancedButton,597,476,163,42);advancedButton.ForeColor=Mint;

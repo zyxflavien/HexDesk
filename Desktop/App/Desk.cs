@@ -564,7 +564,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  2.1.10";
+            Text="海斗助手  2.1.12";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -605,7 +605,8 @@ namespace HexDesk
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
             query.PickNoted+=(id,r)=>{
-                EditableArchive?.Pick(id,r>=0 && processingFrame?-1:r,query.Owned);
+                ResetClick();
+                EditableArchive?.Pick(id,r>=0 && processingFrame && !updatingFromScan?-1:r,query.Owned);
                 offers.Revoke(id,!updatingFromScan || r==-2);
                 if(!updatingFromScan)BreakHud();
             };
@@ -1000,7 +1001,7 @@ namespace HexDesk
                 FlushArchive();
                 if(log!=null) { Note(LogEvent.Exit);log.Dispose();log=null; }
                 if(borderRequested){borderRequested=false;borderMode(0);}
-                dataTimer.Dispose();timer.Dispose();overlay.Dispose();follower.Clear();
+                clickTimer.Dispose();dataTimer.Dispose();timer.Dispose();overlay.Dispose();follower.Clear();
             }
             base.Dispose(disposing);
             if (disposing && planData!=null) planData.Dispose();

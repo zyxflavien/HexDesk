@@ -310,11 +310,11 @@ namespace HexDesk
             if(rows*lineH+headH>.73*h) lineH=(int)((.73*h-headH)/rows);
             if(lineH<11) return result;
             var panel=new Rectangle((int)(w*.945f)-panelW,(int)(h*.083f),panelW,headH+rows*lineH);
-            string header="英雄胜率"+(scene.Status.Contains("近似")?" · 请核对":"")+
+            string header=(roster.Any(HeroStanding.Has)?"英雄榜 · 评级  胜率  #排名":"英雄胜率")+(scene.Status.Contains("近似")?" · 请核对":"")+
                 (scene.RecentSidebar.Length!=0?" · 灰色为刚才":"");
             result.Add(new Strip{Area=panel,Scale=scale,Roster=roster,PriorityCount=priority.Length,Columns=cols,
                 Rows=rows,Cells=Enumerable.Range(0,roster.Length).ToArray(),Recent=scene.RecentSidebar.ToArray(),
-                Lines=new[]{header}.Concat(roster.Select(a=>a.Name+"  "+Percent(a.Win))).ToArray()});
+                Lines=new[]{header}.Concat(roster.Select(a=>a.Name+"  "+HeroStanding.Label(a,Percent(a.Win)))).ToArray()});
             if(scene.DraftWidth!=w || scene.DraftHeight!=h) return result;
             var bounds=new Rectangle(Point.Empty,size);
             Func<Rectangle,bool> clear=r=>bounds.Contains(r) && !result.Any(x=>r.IntersectsWith(x.Area)) &&
@@ -341,8 +341,13 @@ namespace HexDesk
                         int dx=edge ? (int)Math.Round(w*(slot==4 ? -10 : 10)/1280.0) : 0;
                         var r=new Rectangle(x+dx-dw/2,(int)Math.Round(y*w/1280.0),dw,dh);
                         if(!clear(r)) continue;
+                        if(HeroStanding.Has(known[id]) && !edge)
+                        {
+                            var taller=new Rectangle(r.X,r.Y,r.Width,(int)Math.Round(w*27/1280.0));
+                            if(clear(taller))r=taller;
+                        }
                         result.Add(new Strip{Area=r,Scale=scale,DraftHero=id,BenchSlot=slot,
-                            Lines=new[]{Percent(known[id].Win)}});
+                            Lines=new[]{HeroStanding.Label(known[id],Percent(known[id].Win))}});
                         break;
                     }
                 }
@@ -370,7 +375,7 @@ namespace HexDesk
                         var area=new Rectangle(left,mid-height/2,width,height);
                         if(!clear(area)) continue;
                         result.Add(new Strip{Area=area,Scale=scale,DraftHero=a.Id,SidebarSlot=a.SidebarSlot,
-                            Lines=new[]{(units==92?"胜率 ":"")+Percent(known[a.Id].Win)}});
+                            Lines=new[]{(units==92 && !HeroStanding.Has(known[a.Id])?"胜率 ":"")+HeroStanding.Label(known[a.Id],Percent(known[a.Id].Win))}});
                         break;
                     }
                 }
@@ -391,7 +396,7 @@ namespace HexDesk
                 var r=clear(under)?under:beside;
                 if(!clear(r) || choices.Any(other=>r.IntersectsWith(other.Area))) return result;
                 choices.Add(new Strip{Area=r,Scale=scale,DraftHero=a.Id,
-                    Lines=new[]{"胜率 "+Percent(known[a.Id].Win)}});
+                    Lines=new[]{(HeroStanding.Has(known[a.Id])?"":"胜率 ")+HeroStanding.Label(known[a.Id],Percent(known[a.Id].Win))}});
             }
             result.AddRange(choices);
             return result;
@@ -432,7 +437,17 @@ namespace HexDesk
                     g.FillRectangle(choice?emphasis:panel,r);
                     using(var pen=new Pen(choice?Jade:Color.FromArgb(71,142,147),Math.Max(1,u)){Alignment=PenAlignment.Inset})
                         g.DrawRectangle(pen,r.X,r.Y,r.Width-1,r.Height-1);
-                    if(s.BenchSlot>=0)
+                    var h=Book.Heroes.FirstOrDefault(x=>x.Id==s.DraftHero);
+                    if(HeroStanding.Has(h))
+                    {
+                        bool bench=s.BenchSlot>=0;
+                        float pad=Math.Max(1,u);
+                        float inset=bench?pad:3*pad;
+                        var box=new RectangleF(r.X+inset,r.Y+pad,r.Width-2*inset,r.Height-2*pad);
+                        HeroStanding.Draw(g,h,Percent(h.Win),box,(bench?13:choice?17:16)*u,
+                            choice?Paper:Jade,Silver,bench && r.Height>=19*u);
+                    }
+                    else if(s.BenchSlot>=0)
                     {
                         // Numeric rates have no descenders. Fit the glyphs to
                         // the narrow lane without charging full CJK line spacing.
@@ -459,13 +474,16 @@ namespace HexDesk
                     bool priority=i<s.PriorityCount;
                     bool recent=s.Recent.Contains(hero.Id);
                     float left=box.Left,top=box.Top,colW=box.Width,rowH=box.Height;
-                    float rateW=Math.Min(colW*.44f,56*u);
+                    float rateW=HeroStanding.Has(hero)?Math.Min(colW*.54f,(hero.Name.Length>4?63:69)*u):Math.Min(colW*.44f,56*u);
                     g.FillRectangle(priority?emphasis:panel,box);
                     g.FillRectangle(line,left,top,colW,Math.Max(1,u*.65f));
                     DraftText(g,hero.Name,new RectangleF(left+5*u,top,colW-rateW-6*u,rowH),13*u,
                         recent?Color.FromArgb(156,169,181):priority?Amber:Paper,priority,StringAlignment.Near);
-                    DraftText(g,Percent(hero.Win),new RectangleF(left+colW-rateW,top,rateW-4*u,rowH),
-                        13.5f*u,recent?Color.FromArgb(156,169,181):Jade,true,StringAlignment.Far);
+                    var metric=new RectangleF(left+colW-rateW,top,rateW-4*u,rowH);
+                    var ink=recent?Color.FromArgb(156,169,181):Jade;
+                    if(HeroStanding.Has(hero))
+                        HeroStanding.Draw(g,hero,Percent(hero.Win),metric,13.5f*u,ink,recent?ink:Silver,false,recent);
+                    else DraftText(g,Percent(hero.Win),metric,13.5f*u,ink,true,StringAlignment.Far);
                 }
             }
         }

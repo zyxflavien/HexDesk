@@ -29,6 +29,9 @@ namespace HexDesk
 
     internal enum CardReadReason { Conflict, SceneBlocked, MixedGrid, UnsupportedSize, Punctuation,
         NoTitle, WeakTitle, MissingColumns, Inconsistent, Partial, Approximate }
+    // One optional summary on the existing scan. No gesture or input data.
+    internal enum PickCheck { None, OfferReady, OfferUnclear, ContextBlocked, SceneBlocked,
+        Conflict, NoProof, PlayConfirmed, InventoryConfirmed }
     internal enum CardRetry { None, Hidden, Guarded, Recheck, Sustained, Partial, Read, RenderRejected }
 
     // Constructed only by an accepted logging ticket. These geometric counters
@@ -169,6 +172,7 @@ namespace HexDesk
         internal LogIdentity Identity;
         internal HudRead Portrait;
         internal InventoryState HudState;
+        internal PickCheck PickStatus;
         internal bool HudScanned,HudChecked,HudFirstProof;
         internal int HudRaw,HudAmbiguous,HudOffered,HudText,HudEvidence,HudAdded;
         internal int[] HudIds,HudCounts,HudDiagnostics,HudBeforeFilter;
@@ -217,6 +221,8 @@ namespace HexDesk
             fields["width"]=Width;
             fields["height"]=Height;
             fields["layout"]=Layout;
+            if(Mode==LogMode.Automatic && PickStatus!=PickCheck.None && Enum.IsDefined(typeof(PickCheck),PickStatus))
+                fields["pickCheck"]=PickStatus.ToString();
             if(AutoRound && (Mode==LogMode.Automatic || Mode==LogMode.Manual || Mode==LogMode.Shortcut))
             {
                 if(Level>=1 && Level<=18)fields["level"]=Level;
@@ -657,7 +663,7 @@ namespace HexDesk
             return shop?.Shop.Choices?.Take(3).Select(c=>c.Id).ToArray();
         }
         private void LogScan(int ticket,LogMode mode,ScanFrame f,Scene result,LogReason outcome,
-            Rectangle requested,long start,int nextDelay,List<Strip> beforeDraft)
+            Rectangle requested,long start,int nextDelay,List<Strip> beforeDraft,PickCheck pickStatus=PickCheck.None)
         {
             if(ticket==0 || log==null || log.Ticket!=ticket)return;
             long now=clock.ElapsedMilliseconds;
@@ -667,6 +673,7 @@ namespace HexDesk
             if(f!=null && result!=null)
             {
                 e.Width=f.Width;e.Height=f.Height;e.Layout=f.CardLayout;
+                e.PickStatus=pickStatus;
                 e.Portrait=f.SelfRead;e.Source=f.SelfSource;
                 if(mode==LogMode.Automatic || mode==LogMode.Shortcut || mode==LogMode.Manual)
                 {

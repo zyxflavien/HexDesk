@@ -487,7 +487,9 @@ namespace HexDesk
                 Rarity(active.Rarity),12);
             int font=middleWidth<500?13:14;
             Write(g,Percent(stat.Win),Cell(r,1),limited?Soft:Ink.Text,font,true,true);
-            Write(g,Percent(row.Hero.Win),Cell(r,2),Soft,font,false,true);
+            if(HeroStanding.Has(row.Hero))
+                HeroStanding.Draw(g,row.Hero,Percent(row.Hero.Win),Cell(r,2),D(font),Mint,Soft,Cell(r,2).Width<D(85));
+            else Write(g,Percent(row.Hero.Win),Cell(r,2),Soft,font,false,true);
             Write(g,Diff(row.Points),Cell(r,3),limited?Soft:row.Points>0?Mint:row.Points<0?Alert:Soft,font,true,true);
             if(middleWidth>=578)
                 Write(g,Percent(stat.Pick),new Rectangle(D(edges[4]),r.Y,headers[4].Left-D(edges[4]+5),r.Height),

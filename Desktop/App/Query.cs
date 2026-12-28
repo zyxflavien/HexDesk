@@ -65,7 +65,7 @@ namespace HexDesk
             find=Search(sidebar,"英雄、称号或别名");
             find.TextChanged+=(s,e)=>FilterHeroes();
             find.KeyDown+=(s,e)=> { if (e.KeyCode==Keys.Enter && heroes.Count>0) { e.SuppressKeyPress=true; if(!PickingHero || !string.IsNullOrWhiteSpace(find.Text))SelectHero(heroes[0].Id); } };
-            heroRows=Add(sidebar,new Rows(58) { Draw=DrawHero, Tip=i=>heroes[i].Name+"  ·  "+heroes[i].Title+"\n胜率 "+Rate(heroes[i].Win)+"    "+Sample(heroes[i].Count), Choose=(i,x)=>SelectHero(heroes[i].Id), EmptyText="试试英雄称号或别名",AccessibleName="英雄列表" });
+            heroRows=Add(sidebar,new Rows(58) { Draw=DrawHero, Tip=i=>heroes[i].Name+"  ·  "+heroes[i].Title+"\n胜率 "+HeroStanding.Label(heroes[i],Rate(heroes[i].Win))+"    "+Sample(heroes[i].Count), Choose=(i,x)=>SelectHero(heroes[i].Id), EmptyText="试试英雄称号或别名",AccessibleName="英雄列表" });
             profile=Add(this,new Canvas());
             profile.Paint+=(s,e)=>DrawProfile(e.Graphics);
             for (int i=0;i<5;i++)
@@ -203,7 +203,7 @@ namespace HexDesk
             Put(find.Parent,12,46,side-24,34); Put(heroRows,0,90,side,h-90);
             Put(confirmGuide,x,0,main,h);
             Put(profile,x,0,main,72);
-            for(int i=0;i<5;i++) Put(rounds[i],main-270+52*i,18,51,36);
+            for(int i=0;i<5;i++) Put(rounds[i],main-270+52*i,27,51,36);
             Put(deck,x,82,main,106);
             Put(history,x,197,main,40); Put(clear,main-90,2,86,36);
             Put(linkBar,x,239,main,58);
@@ -349,14 +349,14 @@ namespace HexDesk
             int i=HeldAt(x,y);
             if (i>=0) ToggleOwned(owned[i]);
         }
-        internal int AddHudCards(int[] ids)
+        internal int AddHudCards(int[] ids,int sourceRound=-1)
         {
             int before=owned.Count;
             var fresh=ids.Where(id=>names.ContainsKey(id) && !owned.Contains(id) && !dismissed.Contains(id)).Distinct().ToArray();
             if(fresh.Length==0 || before+fresh.Length>Book.MaxOwned) return 0;
             foreach(int id in fresh)
             {
-                InsertHeld(id);recognized.Add(id);cards.Remove(id);PickNoted?.Invoke(id,-1);
+                InsertHeld(id);recognized.Add(id);cards.Remove(id);PickNoted?.Invoke(id,sourceRound);
             }
             Reload();
             return owned.Count-before;
@@ -483,6 +483,12 @@ namespace HexDesk
             if (current) Fill(g,Mint,new Rectangle(0,r.Y,D(3),r.Height));
             Avatar(g,h.Id,new Rectangle(D(12),r.Y+D(10),D(38),D(38)));
             Write(g,h.Name,new Rectangle(D(60),r.Y+D(6),r.Width-D(66),D(24)),current?Mint:Ink.Text,15,true);
+            if(HeroStanding.Has(h))
+            {
+                Write(g,"胜率",new Rectangle(D(60),r.Y+D(30),D(32),D(21)),Soft,12);
+                HeroStanding.Draw(g,h,Rate(h.Win),new Rectangle(D(92),r.Y+D(30),r.Width-D(97),D(21)),D(14),Mint,Soft,false,false,true);
+                return;
+            }
             int right=r.Width-D(7), metric=Math.Min(D(83),right-D(60));
             Write(g,h.Title,new Rectangle(D(60),r.Y+D(30),right-metric-D(63),D(21)),Soft,12);
             Write(g,h.Count>0?"胜率 "+Rate(h.Win):"暂无样本",new Rectangle(right-metric,r.Y+D(30),metric,D(21)),Mint,12,true,true);
@@ -493,7 +499,13 @@ namespace HexDesk
             Avatar(g,Hero.Id,new Rectangle(D(12),D(10),D(52),D(52)));
             int w=profile.Width-D(350);
             Write(g,Identity+"  /  "+Hero.Title,new Rectangle(D(78),D(7),w,D(30)),Ink.Text,16,true);
-            Write(g,"胜率 "+Rate(Hero.Win)+"    选取 "+Rate(Hero.Pick)+"    "+Sample(Hero.Count),new Rectangle(D(78),D(38),w,D(25)),Mint,13);
+            if(HeroStanding.Has(Hero))
+            {
+                HeroStanding.Draw(g,Hero,Rate(Hero.Win),new Rectangle(D(78),D(38),D(108),D(25)),D(16),Mint,Soft,false,false,true);
+                Write(g,"选取 "+Rate(Hero.Pick)+"   "+Sample(Hero.Count),new Rectangle(D(192),D(38),w-D(114),D(25)),Soft,13);
+                Write(g,HeroStanding.Guide,new Rectangle(profile.Width-D(270),D(2),D(258),D(23)),Soft,12,false,true);
+            }
+            else Write(g,"胜率 "+Rate(Hero.Win)+"    选取 "+Rate(Hero.Pick)+"    "+Sample(Hero.Count),new Rectangle(D(78),D(38),w,D(25)),Mint,13);
         }
         private static Color ContrastColor(HeroComparison comparison,int count)
         {

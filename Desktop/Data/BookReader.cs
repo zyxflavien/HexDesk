@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Web.Script.Serialization;
 using System.Text.RegularExpressions;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -265,6 +266,56 @@ namespace HexDesk
             current = tier=="all" ? allRanks : highRanks;
         }
 
+        // Optional per-segment ARAMKit annotations. Validate the entire roster
+        // before filling any field. Standalone and older books keep win rates.
+        private static void ReadHeroRanks(string assetDir, Snapshot db, byte[] checksum)
+        {
+            try
+            {
+                var assets = new DirectoryInfo(assetDir);
+                var segment = assets.Parent;
+                if (assets.Name != "assets" || segment == null || segment.Parent == null ||
+                    (segment.Name != "all" && segment.Name != "high")) return;
+                var path = Path.Combine(segment.Parent.FullName, "meta.json");
+                if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+                const int limit = 256 * 1024;
+                string text;
+                using (var file = File.OpenRead(path))
+                using (var reader = new BinaryReader(file, Utf8))
+                {
+                    if (file.Length <= 0 || file.Length > limit) return;
+                    text = Utf8.GetString(reader.ReadBytes((int)file.Length));
+                }
+                var json = new JavaScriptSerializer { MaxJsonLength = limit, RecursionLimit = 12 };
+                var meta = json.DeserializeObject(text) as Dictionary<string, object>;
+                if (meta == null || !meta.TryGetValue("heroRanks", out var value) ||
+                    !(value is Dictionary<string, object> ranks) ||
+                    !ranks.TryGetValue(segment.Name, out var item) ||
+                    !(item is Dictionary<string, object> block) ||
+                    meta["source"] as string != "ARAMKit" || meta["patch"] as string != db.Patch ||
+                    meta["date"] as string != db.Date ||
+                    !string.Equals(block["payload"] as string, BitConverter.ToString(checksum).Replace("-", ""),
+                                   StringComparison.OrdinalIgnoreCase) ||
+                    !(block["rows"] is object[] rows) || rows.Length != db.Heroes.Count) return;
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    if (!(rows[i] is object[] row) || row.Length != 3 ||
+                        !(row[0] is int id) || id != db.Heroes[i].Id ||
+                        !(row[1] is int rank) || rank != i + 1 ||
+                        !(row[2] is string tier) || tier.Length != 1 || !"SABCD".Contains(tier)) return;
+                }
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    var row = (object[])rows[i];
+                    db.Heroes[i].Rank = (int)row[1];
+                    db.Heroes[i].Tier = (string)row[2];
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                ex is ArgumentException || ex is InvalidOperationException || ex is KeyNotFoundException ||
+                ex is FormatException || ex is OverflowException) { }
+        }
+
         private static Snapshot ReadSnapshot(string assetDir)
         {
             var db = new Snapshot();
@@ -276,7 +327,11 @@ namespace HexDesk
                 var checksum = reader.ReadBytes(32);
                 using (var sha = SHA256.Create()) Check(sha.ComputeHash(file).SequenceEqual(checksum));
                 file.Position = 40;
-                try { ReadBook(reader, db); }
+                try
+                {
+                    ReadBook(reader, db);
+                    ReadHeroRanks(assetDir, db, checksum);
+                }
                 catch
                 {
                     foreach (var page in db.Pages.Values) page.Portrait?.Dispose();

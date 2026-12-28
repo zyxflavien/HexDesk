@@ -567,7 +567,13 @@ namespace HexDesk
                     TextFormatFlags.NoPadding).Width*100/Math.Max(1,D(100))+5);
                 Label(g,me.Name,x,top+23,width,47,Ink.Text,font,true);
                 if(width-nameW>me.Title.Length*15+16) Label(g,me.Title,x+nameW+11,top+30,width-nameW-11,39,Soft,15);
-                Label(g,Valid(me.Win,me.Count)?"英雄胜率  "+Rate(me.Win)+"    ·    "+Sample(me.Count):"暂无英雄胜率样本",
+                if(HeroStanding.Has(me))
+                {
+                    Label(g,"英雄胜率",x,top+72,64,26,Soft,14);
+                    HeroStanding.Draw(g,me,Rate(me.Win),Box(x+68,top+72,106,26),D(16),Mint,Soft,false,false,true);
+                    Label(g,Sample(me.Count),x+181,top+72,width-181,26,Soft,14);
+                }
+                else Label(g,Valid(me.Win,me.Count)?"英雄胜率  "+Rate(me.Win)+"    ·    "+Sample(me.Count):"暂无英雄胜率样本",
                     x,top+72,width,26,Soft,14);
             }
             var b=pauseButton;
@@ -647,7 +653,9 @@ namespace HexDesk
                 Avatar(g,item.Id,Box(x+10,yy,d,d));
                 int tx=x+20+d;
                 Label(g,item.Name,tx,yy-3,width-26-d,25,Ink.Text,15,true);
-                Label(g,Valid(item.Win,item.Count)?Rate(item.Win):"无样本",tx,yy+23,width-26-d,29,
+                if(HeroStanding.Has(item))
+                    HeroStanding.Draw(g,item,Rate(item.Win),Box(tx,yy+23,width-26-d,29),D(17),Mint,Soft,false,false,true);
+                else Label(g,Valid(item.Win,item.Count)?Rate(item.Win):"无样本",tx,yy+23,width-26-d,29,
                     item.Count<1000?Gold:Mint,18,true);
                 Label(g,Valid(item.Win,item.Count)?"胜率  ·  "+Sample(item.Count):"暂无数据",x+10,yy+d+5,width-17,23,Soft,12);
             }

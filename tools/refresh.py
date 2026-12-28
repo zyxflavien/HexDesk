@@ -32,7 +32,9 @@ RIOT_VERSION = "16.24.1"
 MODULES = ("akarsenal.py", "akbook.py", "akgear.py", "aknet.py", "sync.py")
 # Canonical JSON hashes pin every file digest in the two manifests.
 STATIC_SHA = "9fc0e183df02102daa6e3dc6b30691ae9513df3568905124279520d65b2aeac6"
-BASE_SHA = "74a9d34f32aae8084471628adb6487dd59ee36b828331d5b5f75735d08ca9fcd"
+BASE_SHA = "db1ebed25e8fb27cf173ab062e78c86d8c3933369d2693fbc8d8d76692ad532f"
+# Keep complete offline installations from before hero standings readable.
+LEGACY_BASE_SHA = "74a9d34f32aae8084471628adb6487dd59ee36b828331d5b5f75735d08ca9fcd"
 RIOT_FILES = {
     "champion-riot.json": "data/zh_CN/champion.json",
     "item-riot.json": "data/zh_CN/item.json",
@@ -209,7 +211,7 @@ def verified_database(root, version):
     try:
         meta = decode(read(root / "meta.json"))
         key = version["dataPath"].split("/")[-1]
-        if key == BASELINE and canonical(meta) != BASE_SHA:
+        if key == BASELINE and canonical(meta) != (BASE_SHA if "heroRanks" in meta else LEGACY_BASE_SHA):
             return False
         if "allMatches" in version:
             expected = sync.current({"latest": version["version"], "versions": [version]})
