@@ -28,8 +28,8 @@ namespace HexDesk
         private GearPlan gear;
         private GearStep[] route = Array.Empty<GearStep>();
         private ArsenalData icons;
-        private bool ownIcons, triedIcons, paused, draft, canResume;
-        private string PauseLabel => paused ? "恢复识别" : "暂停识别";
+        private bool ownIcons, triedIcons, paused, draft, canResume, freshStart;
+        private string PauseLabel => paused ? (!canResume?"连接设置":freshStart?"开始识别":"恢复识别") : "暂停识别";
         private string stage = "", portraitHelp = "", inventory = "", draftHint = "";
         private bool NeedHero => portraitHelp.Length>0;
         private int round, hot = None, pressed = None, cursor = None, w, h, gap, pad;
@@ -79,7 +79,7 @@ namespace HexDesk
         }
 
         internal void Present(Hero hero, bool confirmed, string stage, int round, int[] owned,
-            int[] compared, GearPlan plan, int[] visibleHeroes, bool paused, string issue = null, string inventoryStatus = null,string carried = null,bool canResume = true)
+            int[] compared, GearPlan plan, int[] visibleHeroes, bool paused, string issue = null, string inventoryStatus = null,string carried = null,bool canResume = true,bool freshStart=false)
         {
             bool lastMode = Overview;
             int lastAction = MainPage;
@@ -88,6 +88,7 @@ namespace HexDesk
             this.stage = (stage ?? "").Trim().Replace('\r',' ').Replace('\n',' ');
             this.paused = paused;
             this.canResume = canResume;
+            this.freshStart=freshStart;
             inventory=inventoryStatus??"";
             draftHint=carried??"";
             AccessibleDescription=PauseLabel+(paused && !canResume?"（打开设置）":"");
@@ -503,7 +504,7 @@ namespace HexDesk
             using(var b=new SolidBrush(Color.FromArgb(34,color))) g.FillEllipse(b,Box(x,y+3,16,16));
             using(var b=new SolidBrush(color)) g.FillEllipse(b,Box(x+4,y+7,8,8));
             string text=stage.Length>0?stage:me!=null?"对局中":draft?"英雄选择":"等待对局";
-            if(paused) text=canResume?"已暂停":"全自动已关闭";
+            if(paused) text=canResume?(freshStart?"仅识别前台游戏":"已暂停"):"全自动已关闭";
             if(!Overview) text+="    /    "+Scope;
             Label(g,text,x+24,y,width-24,22,color,14,true);
         }
@@ -522,11 +523,11 @@ namespace HexDesk
                     textX+=104; width-=104;
                 }
                 Status(g,textX,top,width);
-                string title=paused?(canResume?"随时可以继续":"当前为离线模式"):draft?"备战席已就绪":NeedHero?portraitHelp:UnknownCards?"等待确认英雄":"准备好，随时开局";
+                string title=paused?(canResume?(freshStart?"准备开局":"随时可以继续"):"当前为离线模式"):draft?"备战席已就绪":NeedHero?portraitHelp:UnknownCards?"等待确认英雄":"准备好，随时开局";
                 if(me!=null && !paused) title=me.Name;
                 if(draftHint.Length>0 && !paused) title=draftHint;
                 if(Reviewing && !paused && !NeedHero)title="核对本局已选";
-                string sub=paused?(canResume?"点右上角「恢复识别」，继续跟随前台对局。":"点右上角「恢复识别」，在设置中选择连接方式。"):draft?"按画面顺序查看胜率，挑选适合这局的英雄。":
+                string sub=paused?(canResume?(freshStart?"点「开始识别」，回到游戏看胜率和出装。":"点「恢复识别」，继续跟随前台对局。"):"点右上角「连接设置」，选择连接方式。"):draft?"按画面顺序查看胜率，挑选适合这局的英雄。":
                     NeedHero?"切回游戏会继续识别，也可以现在手选，保留本局记录。":
                     UnknownCards?"确认本人英雄后，即可查看这组卡的胜率。":"回到游戏前台，识别到英雄后自动显示选卡与出装。";
                 if(draftHint.Length>0 && !paused) sub=draft?"进局后用头像和技能复核，换人会重新核对。":"正在复核头像与技能。英雄不对时，可手选纠正。";
@@ -550,9 +551,16 @@ namespace HexDesk
                 if(inventory.Length>0)
                 {
                     var lines=inventory.Split('\n');
-                    int right=w-pad, span=Math.Min(364,w*38/100), yy=Math.Max(55,(bh-46)/2);
-                    Label(g,lines[0],right-span,yy,span,23,Mint,14,true,true);
-                    if(lines.Length>1)Label(g,lines[1],right-span,yy+23,span,22,Soft,13,false,true);
+                    int right=w-pad, span=Math.Min(364,w*38/100);
+                    int labelWidth=0;
+                    for(int i=0;i<lines.Length;i++)
+                        labelWidth=Math.Max(labelWidth,TextRenderer.MeasureText(lines[i],Face(i==0?14:13,i==0),
+                            Size.Empty,TextFormatFlags.NoPadding).Width);
+                    span=Math.Min(span,Math.Max(114,12+(labelWidth*100+D(100)-1)/D(100)));
+                    int yy=Math.Max(60,(bh-46)/2);
+                    Tile(g,new Rectangle(right-span-18,yy-5,span+18,lines.Length>1?55:33),Color.FromArgb(220,Night),8);
+                    Label(g,lines[0],right-span-9,yy,span,23,Mint,14,true,true);
+                    if(lines.Length>1)Label(g,lines[1],right-span-9,yy+23,span,22,Soft,13,false,true);
                 }
                 int font=me.Name.Length>7?23:bh>=175?32:28;
                 int nameW=Math.Min(width,TextRenderer.MeasureText(me.Name,Face(font,true),Size.Empty,

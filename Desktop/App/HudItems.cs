@@ -41,20 +41,45 @@ namespace HexDesk
             internal float Value, Margin;
         }
 
+        private static Entry[] ReadEntries(string dir)
+        {
+            string path = Path.Combine(dir, "arsenal.dat");
+            if (!File.Exists(path) || new FileInfo(path).Length > 16*1024*1024) return null;
+            string line;
+            using (var file = new StreamReader(path, new UTF8Encoding(false,true))) line=file.ReadLine();
+            if (line==null || line.Length>512*1024 || line.Contains("__type")) return null;
+            var catalog=new JavaScriptSerializer().Deserialize<Index>(line);
+            var entries=catalog.Equipment;
+            if (entries==null || entries.Length<2 || entries.Length>512) return null;
+            return entries;
+        }
+
+        // Use the installed catalog for manual edits even when icon matching is off.
+        internal static int[] EquipmentIds()
+        {
+            try
+            {
+                var entries=ReadEntries(RankData.Arsenal);
+                if(entries==null)return Empty;
+                var ids=new SortedSet<int>();
+                foreach(var e in entries)
+                    if(e!=null && e.Id>0 && !string.IsNullOrEmpty(e.Name) && GearCatalog.Name(e.Id)==e.Name)
+                        ids.Add(e.Id);
+                var result=new int[ids.Count];
+                ids.CopyTo(result);
+                return result;
+            }
+            catch(Exception){return Empty;}
+        }
+
         // Only packaged artwork descriptors are cached. Every other buffer is call-local.
         private static Icon[] Load()
         {
             try
             {
                 string dir = RankData.Arsenal;
-                string path = Path.Combine(dir, "arsenal.dat");
-                if (!File.Exists(path) || new FileInfo(path).Length > 16*1024*1024) return null;
-                string line;
-                using (var file = new StreamReader(path, new UTF8Encoding(false,true))) line=file.ReadLine();
-                if (line==null || line.Length>512*1024 || line.Contains("__type")) return null;
-                var catalog=new JavaScriptSerializer().Deserialize<Index>(line);
-                var entries=catalog.Equipment;
-                if (entries==null || entries.Length<2 || entries.Length>512) return null;
+                var entries=ReadEntries(dir);
+                if(entries==null)return null;
                 var ids=new HashSet<int>();
                 var sheets=new SortedDictionary<int,List<Entry>>();
                 foreach (var e in entries)

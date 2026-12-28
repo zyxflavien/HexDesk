@@ -20,6 +20,8 @@ namespace HexDesk
             internal float[] V;
             internal float[][] Template;
             internal float[] Edges;
+            internal byte[] Levels;
+            internal float[] Interior,Contour;
             internal double DX,DY,Span;
         }
 
@@ -122,6 +124,12 @@ namespace HexDesk
                 if (side<6 || !Sample(gray,24,24,(x1+x0)*.5,(y1+y0)*.5,side,model.V))
                     { invalid=true;return; }
                 model.Span=side;
+                model.Levels=gray;
+                model.Interior=Array.ConvertAll(Masks[1],p=>(float)model.Levels[p]);
+                model.Contour=new float[Core.Length*2];
+                if(!Normalize(model.Interior) ||
+                    !Edges(Array.ConvertAll(model.Levels,v=>(float)v),model.Contour))
+                    Array.Clear(model.Interior,0,model.Interior.Length);
                 model.DX=(x1+x0)*.5-11.5;
                 model.DY=(y1+y0)*.5-11.5;
                 model.Template=new float[Masks.Length][];
@@ -960,6 +968,246 @@ namespace HexDesk
                 ResolveFlat(hits,offered);
                 if(offered!=null && offered.Count>=2 && offered.Count<=9)
                     FixedSlot(pixels,stride,top,skip,offered,hits);
+                if(FirstProof==0 && offered!=null && offered.Count>=3 && offered.Count<=7 &&
+                    hits.Count>=2 && hits.Count<=6)
+                    VerifyRow(pixels,stride,top,skip,offered,hits);
+            }
+
+            // Only a previously observed, unresolved tile can be revisited.
+            // An adjacent verified tile constrains registration, never identity.
+            private void VerifyRow(IntPtr pixels,int stride,int top,int skip,HashSet<int> offered,List<Hit> hits)
+            {
+                int budget=2,found=-1;
+                int valid=0;
+                foreach(var model in models)
+                    foreach(int key in model.Ids)if(offered.Contains(key))valid++;
+                if(valid!=offered.Count)return;
+                for(int i=1;i<hits.Count;i++)
+                    for(int j=0;j<i;j++)
+                        if(hits[i].Id!=0 && hits[i].Id==hits[j].Id)return;
+                Hit proposal=default(Hit);
+                for(int i=0;i<hits.Count;i++)
+                {
+                    var a=hits[i];
+                    if(a.Id!=0 || (a.Reject!=3 && a.Reject!=0) || a.Score<.93f ||
+                        a.Size<32 || a.Size>unit*.062 || a.Local || a.GridVerified)continue;
+                    if(a.Reject==0 && a.Score>=.97f)continue;
+                    int count=0;
+                    foreach(var b in hits)
+                    {
+                        if(b.Id==0 || !offered.Contains(b.Id) || b.Local || b.GridVerified || b.Score<.95f ||
+                            b.Prototype==a.Prototype || Math.Abs(b.Size-a.Size)>a.Size*.10)continue;
+                        int dx=Math.Abs(b.X-a.X),dy=Math.Abs(b.Y-a.Y);
+                        int gap=Math.Max(dx,dy);
+                        if(Math.Min(dx,dy)<=a.Size*.09 && gap>=a.Size*1.01 && gap<=a.Size*1.32)
+                            count++;
+                    }
+                    if(count==0)continue;
+                    if(--budget<0)return;
+                    int winner=VerifyGlyph(pixels,stride,top,skip,a);
+                    if(winner<0)winner=VerifyFill(pixels,stride,top,skip,a);
+                    if(winner<0)continue;
+                    if(winner!=a.Prototype && WasOffered(models[a.Prototype],offered))continue;
+                    int id=0;
+                    foreach(int key in models[winner].Ids)
+                    {
+                        if(!offered.Contains(key))continue;
+                        if(id!=0){id=0;break;}
+                        id=key;
+                    }
+                    if(id<=0)continue;
+                    for(int j=0;j<hits.Count;j++)
+                    {
+                        if(i==j)continue;
+                        if(hits[j].Id==id || hits[j].Prototype==winner ||
+                            hits[j].Prototype==a.Prototype)return;
+                    }
+                    if(found>=0)return;
+                    a.Id=id;a.Prototype=winner;a.Assisted=a.Local=true;
+                    proposal=a;found=i;
+                }
+                if(found<0)return;
+                // Do not change the winner of a tie between separate clusters.
+                // All readable tiles must already be in this component.
+                int connected=1<<found;
+                for(int pass=0;pass<hits.Count;pass++)
+                {
+                    int before=connected;
+                    for(int i=0;i<hits.Count;i++)
+                    {
+                        if((connected&(1<<i))==0)continue;
+                        for(int j=0;j<hits.Count;j++)
+                            if(Neighbors(hits[i],hits[j]))connected|=1<<j;
+                    }
+                    if(before==connected)break;
+                }
+                for(int j=0;j<hits.Count;j++)
+                    if(hits[j].Id!=0 && (connected&(1<<j))==0)return;
+                hits[found]=proposal;
+            }
+
+            // Re-register the interior independently of the rim, badge and
+            // initial connected component. Every plausible prototype, including
+            // those outside the offer, competes at its own best registration.
+            private int VerifyGlyph(IntPtr pixels,int stride,int top,int skip,Hit hit)
+            {
+                var cells=Masks[1];var v=observed[1];
+                double step=hit.Size/24.0;
+                int winner=-1;
+                double bx=0,by=0,bs=0;
+                float high=0,next=0;
+                var pool=new List<int>();
+                if(!ReadGrid(hit.X,hit.Y,step))return -1;
+                for(int j=0;j<v.Length;j++)v[j]=full[cells[j]];
+                if(!Normalize(v))return -1;
+                for(int i=0;i<models.Length;i++)
+                    if(Correlation(v,models[i].Interior)>=.78f)pool.Add(i);
+                if(pool.Count==0 || pool.Count>24)return -1;
+                Array.Clear(similarities,0,similarities.Length);
+                for(int z=-1;z<=1;z++)
+                for(int dx=-1;dx<=1;dx++)
+                for(int dy=-1;dy<=1;dy++)
+                {
+                    double s=step*(1+.035*z),x=hit.X+dx*.24*step,y=hit.Y+dy*.24*step;
+                    if(!ReadGrid(x,y,s) || !Edges(full,edges))continue;
+                    for(int j=0;j<v.Length;j++)v[j]=full[cells[j]];
+                    if(!Normalize(v))continue;
+                    foreach(int i in pool)
+                    {
+                        float fit=.55f*Correlation(v,models[i].Interior)+
+                            .45f*Correlation(edges,models[i].Contour);
+                        if(fit>similarities[i])similarities[i]=fit;
+                        if(fit>high){high=fit;winner=i;bx=x;by=y;bs=s;}
+                    }
+                }
+                if(winner<0 || high<.925f || !ReadGrid(bx,by,bs) || !Edges(full,edges))return -1;
+                var target=models[winner];
+                for(int j=0;j<v.Length;j++)v[j]=full[cells[j]];
+                if(!Normalize(v) || Correlation(v,target.Interior)<.94f ||
+                    Correlation(edges,target.Contour)<.90f)return -1;
+                foreach(int i in pool)
+                    if(i!=winner)next=Math.Max(next,similarities[i]);
+                if(high-next<.006f)return -1;
+                if(winner!=hit.Prototype && (high-next<.016f || high<.95f))return -1;
+
+                // Differences across the same contour cancel an additive tint.
+                // Require multiple directions and quadrants, with enough colour
+                // contrast to reject a monochrome or recoloured look-alike.
+                double sum=0,b=0,g=0;
+                int total=0,agree=0,quadrants=0,horizontal=0;
+                for(int j=0;j<Core.Length*2;j++)
+                {
+                    if(Math.Abs(target.Contour[j])<.038f || edges[j]*target.Contour[j]<=0)continue;
+                    int p=Core[j/2],d=(j%2==0?1:24)*(edges[j]>0?1:-1);
+                    int light=ColorAt(pixels,stride,top,skip,bx,by,bs,p+d);
+                    int dark=ColorAt(pixels,stride,top,skip,bx,by,bs,p-d);
+                    int cb=(light&255)-(dark&255),cg=((light>>8)&255)-((dark>>8)&255);
+                    int cr=((light>>16)&255)-((dark>>16)&255);
+                    int power=cb+cg+cr;
+                    if(power<132)continue;
+                    total++;
+                    double db=300.0*(cb-cr)/power-target.Blue,dg=300.0*(cg-cr)/power-target.Green;
+                    if(db*db+dg*dg>16*16)continue;
+                    agree++;
+                    if(j%2==0)horizontal++;
+                    quadrants|=1<<((p%24>=12?1:0)+(p/24>=12?2:0));
+                    b+=cb-cr;g+=cg-cr;sum+=power;
+                }
+                if(agree<24 || agree<total*.82 || horizontal<6 || agree-horizontal<6 ||
+                    (quadrants&(quadrants-1))==0)return -1;
+                double blue=300*b/sum,green=300*g/sum;
+                double eb=blue-target.Blue,eg=green-target.Green;
+                if(blue*blue+green*green<36 || eb*eb+eg*eg>64)return -1;
+                foreach(int i in pool)
+                {
+                    if(i==winner || high-similarities[i]>=.026f)continue;
+                    double db=blue-models[i].Blue,dg=green-models[i].Green;
+                    if(db*db+dg*dg<18*18)return -1;
+                }
+                return winner;
+            }
+
+            // Some HUD skins replace the tier gradient with a solid foreground.
+            // Compare the entire silhouette against cuts of the original artwork.
+            // Neither the foreground tint nor the offered IDs pick the silhouette.
+            private int VerifyFill(IntPtr pixels,int stride,int top,int skip,Hit hit)
+            {
+                var cells=Masks[1];var v=observed[1];
+                double step=hit.Size/24.0;
+                if(!ReadGrid(hit.X,hit.Y,step))return -1;
+                int bright=0;
+                double sum=0,power=0;
+                foreach(int p in cells)
+                {
+                    if(full[p]<160)continue;
+                    bright++;sum+=full[p];power+=full[p]*full[p];
+                }
+                if(bright<36 || bright>cells.Length*.65 || power-sum*sum/bright>bright*125)return -1;
+                float cut=(float)(sum/bright*.60);
+                for(int j=0;j<v.Length;j++)v[j]=full[cells[j]];
+                if(!Normalize(v))return -1;
+                var pool=new List<int>();
+                for(int i=0;i<models.Length;i++)
+                    if(Correlation(v,models[i].Interior)>=.76f)pool.Add(i);
+                if(pool.Count==0 || pool.Count>24)return -1;
+                var errors=new int[models.Length];
+                foreach(int i in pool)errors[i]=cells.Length;
+                int winner=-1,low=cells.Length;
+                var histogram=new int[64];
+                double bx=0,by=0,bs=0;
+                for(int z=-1;z<=1;z++)
+                for(int dx=-1;dx<=1;dx++)
+                for(int dy=-1;dy<=1;dy++)
+                {
+                    double s=step*(1+.035*z),x=hit.X+dx*.27*step,y=hit.Y+dy*.27*step;
+                    if(!ReadGrid(x,y,s))continue;
+                    foreach(int i in pool)
+                    {
+                        Array.Clear(histogram,0,histogram.Length);
+                        int error=0;
+                        var levels=models[i].Levels;
+                        foreach(int p in cells)
+                        {
+                            bool lit=full[p]>=cut;
+                            if(!lit)error++;
+                            histogram[levels[p]/4]+=lit?1:-1;
+                        }
+                        for(int k=0;k<=44;k++)
+                        {
+                            error+=histogram[k];
+                            if(k<18 || error>=errors[i])continue;
+                            errors[i]=error;
+                            if(error<low){low=error;winner=i;bx=x;by=y;bs=s;}
+                        }
+                    }
+                }
+                if(winner<0 || low>6)return -1;
+                foreach(int i in pool)if(i!=winner && errors[i]<low+4)return -1;
+                var target=models[winner];
+                if(target.Blue*target.Blue+target.Green*target.Green<64 ||
+                    !ReadGrid(bx,by,bs) || !Edges(full,edges) || Correlation(edges,target.Contour)<.80f)return -1;
+                for(int j=0;j<v.Length;j++)v[j]=full[cells[j]];
+                if(!Normalize(v) || Correlation(v,target.Interior)<.87f)return -1;
+                int total=0,agree=0;
+                foreach(int p in cells)
+                {
+                    if(full[p]<cut)continue;
+                    total++;
+                    int c=ColorAt(pixels,stride,top,skip,bx,by,bs,p);
+                    int b=c&255,g=(c>>8)&255,r=(c>>16)&255;
+                    if(b+g+r<480)continue;
+                    double db=300.0*(b-r)/(b+g+r)-target.Blue,dg=300.0*(g-r)/(b+g+r)-target.Green;
+                    if(db*db+dg*dg<=36)agree++;
+                }
+                return agree>=36 && agree>=total*.92 ? winner : -1;
+            }
+
+            private static int ColorAt(IntPtr pixels,int stride,int top,int skip,
+                double x,double y,double step,int p)
+            {
+                int ix=(int)Math.Round(x+(p%24-11.5)*step);
+                int iy=(int)Math.Round(y+(p/24-11.5)*step);
+                return Marshal.ReadInt32(pixels,(top+iy*skip)*stride+ix*skip*4);
             }
 
             private bool FirstBoundary(double cx,double cy,double step)

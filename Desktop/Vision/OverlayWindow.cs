@@ -157,7 +157,10 @@ namespace HexDesk
                 int bottom = dock ? (int)Math.Round(cy + .671f*pitch) :
                     (int)Math.Floor((cards.Min(c => c.Y)+.038f)*h);
                 float ratio = Math.Min(1, Math.Max(0, (dpi-96f)/96));
-                float targetWidth = Math.Min(spacing*.846f, pitch*(.755f+.03f*ratio));
+                // High-DPI on a small viewport: use available horizontal space
+                // without raising the strip into the description or reroll area.
+                float compact = Math.Max(0, Math.Min(1, (330-pitch)/90f));
+                float targetWidth = Math.Min(spacing*.846f, pitch*(.755f+(.03f+.027f*compact)*ratio));
                 float available = Math.Min(2*margin-6, Math.Min(spacing-12, (bottom-4)*3.35f));
                 int width = (int)Math.Floor(Math.Min(available, Math.Max(140,targetWidth)));
                 if (width < 135) return result;
@@ -692,7 +695,7 @@ namespace HexDesk
             var result=new List<Strip>();
             if (size.Width<480 || size.Height<270 || dpi==0) return result;
             float scale=Math.Min(3,Math.Max(1,Math.Max(dpi/96f,size.Height/1200f)));
-            scale=Math.Min(scale,size.Width/400f);
+            scale=Math.Min(scale,Math.Min(size.Width/400f,Math.Max(.9f,size.Height/480f)));
             int width=(int)Math.Round((prolonged?236:184)*scale),height=(int)Math.Round(36*scale);
             result.Add(new Strip { Area=new Rectangle((size.Width-width)/2,Math.Max(4,size.Height/12),width,height),
                 Scale=scale, Lines=new[]{prolonged?"请移开遮挡 · 自动重试中":"正在复核卡面…"} });
@@ -759,10 +762,44 @@ namespace HexDesk
                 a.Columns==b.Columns && a.Rows==b.Rows;
         }
 
+        private static bool CardLayer(List<Strip> strips)
+        {
+            return strips.Count>0 && strips.All(s=>s.Name!=null && s.Shop==null && s.Roster==null);
+        }
+
+        private static bool Close(Rectangle a,Rectangle b,int tolerance)
+        {
+            return a.IsEmpty==b.IsEmpty && Math.Abs(a.Left-b.Left)<=tolerance &&
+                Math.Abs(a.Top-b.Top)<=tolerance && Math.Abs(a.Right-b.Right)<=tolerance &&
+                Math.Abs(a.Bottom-b.Bottom)<=tolerance;
+        }
+
+        private static void AlignCards(List<Strip> before,List<Strip> next)
+        {
+            foreach(var item in next)
+            {
+                // Bound drift relative to the last painted slot, not the last
+                // raw OCR box. No text, IDs, tier, rank or notices are reused.
+                int px=Math.Max(2,(int)Math.Ceiling(3*item.Scale));
+                var match=before.FirstOrDefault(x=>x.Docked==item.Docked && Close(x.Area,item.Area,px) &&
+                    Close(x.Corners,item.Corners,px*2) && Close(x.Badge,item.Badge,px*2));
+                if(match==null || next.Any(x=>x!=item && x.Area.IntersectsWith(match.Area)))continue;
+                item.Area=match.Area;
+                item.Scale=match.Scale;
+                item.Corners=match.Corners;
+                item.Badge=match.Badge;
+            }
+        }
+
         // Carry only a position for an independently planned current item.
         // Clear, monitor moves, DPI changes and scene changes break continuity.
         internal static void Align(List<Strip> before,List<Strip> next,Scene scene)
         {
+            if(scene!=null && scene.Cards.Count>0 && CardLayer(before) && CardLayer(next))
+            {
+                AlignCards(before,next);
+                return;
+            }
             if(before.Count==0 || next.Count==0 || scene==null || !Grid(before[0],next[0])) return;
             var old=before[0];var panel=next[0];
             var used=new bool[panel.Rows*panel.Columns];
@@ -816,8 +853,28 @@ namespace HexDesk
                 x.Slots.Zip(y.Slots,(l,r)=>l.Id==r.Id && l.Bought==r.Bought && l.Locked==r.Locked).All(v=>v);
         }
 
+        // The outermost stroke has width 4 at 320px. Include antialiasing
+        // beyond all three shapes, even when a card or association disappears.
+        private static Rectangle Ink(Strip s)
+        {
+            var r=s.Area;
+            if(!s.Corners.IsEmpty) r=Rectangle.Union(r,s.Corners);
+            if(!s.Badge.IsEmpty) r=Rectangle.Union(r,s.Badge);
+            int pad=3+(int)Math.Ceiling(Math.Max(s.Area.Width,s.Corners.Width)/140f);
+            r.Inflate(pad,pad);
+            return r;
+        }
+
         internal static IEnumerable<Rectangle> Changed(List<Strip> before,List<Strip> next,Rectangle client)
         {
+            if(CardLayer(before) && CardLayer(next))
+            {
+                foreach(var old in before)
+                    if(!next.Any(x=>Same(old,x)))yield return Rectangle.Intersect(client,Ink(old));
+                foreach(var item in next)
+                    if(!before.Any(x=>Same(item,x)))yield return Rectangle.Intersect(client,Ink(item));
+                yield break;
+            }
             if(before.Count==0 || next.Count==0 || !Grid(before[0],next[0]))
             {
                 if(before.Count!=next.Count || before.Any(x=>x.Roster!=null) || next.Any(x=>x.Roster!=null) ||
@@ -845,7 +902,8 @@ namespace HexDesk
             // Erase disappeared labels inside the same buffered paint as the
             // replacement. Never clear the entire transparent surface on a patch.
             using(var background=new SolidBrush(key)) g.FillRectangle(background,clip);
-            OverlayLayout.Paint(g,current.Where(s=>(s.Roster==null && s.DraftHero==0) || s.Area.IntersectsWith(clip)));
+            OverlayLayout.Paint(g,current.Where(s=>s.Name!=null ? Ink(s).IntersectsWith(clip) :
+                (s.Roster==null && s.DraftHero==0) || s.Area.IntersectsWith(clip)));
         }
     }
 

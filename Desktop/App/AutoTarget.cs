@@ -160,6 +160,31 @@ namespace HexDesk
             return false;
         }
 
+        // Called only on the UI thread after a successful foreground Probe.
+        // Consume its signed proof without a second process lookup.
+        internal static long ClientBirth(WindowTarget window)
+        {
+            var proof=Cache[Draft];
+            return previous!=null && previous.Role==Draft && previous.Target.SameAs(window) &&
+                proof!=null && proof.Pid==previous.Pid && proof.Accepted && Alive(proof)?proof.Born:0;
+        }
+
+        // Reuse the signed game proof and its creation time. No handle, title
+        // or process ID needs to be persisted to recognize the same match.
+        internal static long VerifiedGame(WindowTarget target)
+        {
+            if(target==null || target.Synthetic || !target.MatchClient)return 0;
+            try
+            {
+                var current=Observe();
+                if(current==null || current.Role!=Game || !target.SameAs(current.Target) ||
+                    !Trusted(Game,current.Pid,Win.GetTickCount64()))return 0;
+                var proof=Cache[Game];
+                return proof!=null && proof.Accepted && Alive(proof) ? proof.Born : 0;
+            }
+            catch(Exception){ return 0; }
+        }
+
         // 0 means no verified foreground candidate yet. 1 = client, 2 = game.
         // Even a positive probe grants no permission to read after a focus change.
         internal static int Probe(out WindowTarget candidate)

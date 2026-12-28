@@ -154,7 +154,10 @@ namespace HexDesk
                 if(index!=waves.Count-1 && row.Catchup==0 && !row.Twice.Contains(id))continue;
                 hints.Add(id);
             }
-            return hints.ToArray();
+            // Compare the current wave first, with older candidates eligible
+            // only after the independent vote checks above. Conflicts are vetoed
+            // across the entire history before this ordering is applied.
+            return hints.OrderByDescending(Order).ToArray();
         }
         // A geometry-only frame is neither positive evidence nor a reroll.
         // Do not lose a verified row across the fade into combat or shop.
@@ -561,7 +564,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  2.1.6";
+            Text="海斗助手  2.1.10";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;
@@ -574,14 +577,14 @@ namespace HexDesk
             equipment=new GearPanel(planData);
             home=new LiveHome(planData);
             equipment.ToggleBought+=ToggleItem;
-            equipment.ResetBought+=()=>{ if (!presenting) { mutedGear.UnionWith(bought);bought.Clear();PlanChanged("已撤销全部已购记录。"); } };
+            equipment.ResetBought+=()=>{ if (!presenting) { mutedGear.UnionWith(bought);bought.Clear();EditableArchive?.ClearItems();PlanChanged("已撤销全部已购记录。"); } };
             equipment.FocusChanged+=value=>{
                 if (!presenting && value>=0 && value<=4 && focus!=value) {focus=value;PlanChanged("已更新出装情境。");}
             };
             libraryData=new ArsenalData(RankData.Source);
             libraryGear=new GearPanel(libraryData);
             ledger=new RoundLedger(query,()=>SwitchPage(1),()=>SwitchPage(0));
-            pages=new Control[]{query,equipment,review,tools,basic,arsenal,ledger,home,explorer,timeline,library,libraryGear,settings};
+            pages=new Control[]{query,equipment,review,tools,basic,arsenal,ledger,home,explorer,timeline,library,libraryGear,settings,archivePage};
             foreach(var panel in pages)Add(this,panel).Visible=false;
             SetUpShell();
             recall=Btn(this,"按轮补记",()=>SwitchPage(6));
@@ -596,16 +599,19 @@ namespace HexDesk
                 zoom[i]=Btn(this,modes[i],()=>{zoomChoice=mode;RefreshMonitor(true);});
                 zoom[i].AccessibleName="界面缩放 "+modes[i];
             }
+            archivePage.OutcomeEdited+=OnOutcomeEdited;
             query.Notice+=Say;
             query.RoundChosen+=ChooseRound;
             query.OpenPlan+=()=>SwitchPage(1);
             query.PickNoted+=ledger.Note;
             query.PickNoted+=(id,r)=>{
+                EditableArchive?.Pick(id,r>=0 && processingFrame?-1:r,query.Owned);
                 offers.Revoke(id,!updatingFromScan || r==-2);
                 if(!updatingFromScan)BreakHud();
             };
             query.WaveOf=offers.Order;
             query.MatchReset+=()=>{
+                ResetArchive();
                 ForgetSkin();Note(LogEvent.Reset);
                 bought.Clear();mutedGear.Clear();firstUnknown=false;offers.Reset();BreakHud();hudNote=hudDetails="";restoreGrace=0;
                 focus=0;planKey="";ledger.Reset();previousMatch=null;previousHero=0;
@@ -614,6 +620,8 @@ namespace HexDesk
                 ResetRounds();
             };
             query.Changed+=()=> {
+                if(query.Confirmed && (archiveFrame || processingFrame && updatingFromScan || query.Origin==HeroOrigin.Manual && !updatingFromScan))
+                    EditableArchive?.Identify(query.Hero.Id);
                 if (!updatingFromScan) { if(query.Confirmed)ForgetSkin();CancelScan();Note(LogEvent.Context,LogReason.Manual); }
                 UpdateContext();
                 if (page>=0) { RefreshPlan(); SyncPanels(); }
@@ -730,12 +738,12 @@ namespace HexDesk
         private void ToggleItem(int id)
         {
             if (presenting || id<=0 || string.IsNullOrEmpty(GearCatalog.Name(id))) return;
-            if (bought.Remove(id)) { mutedGear.Add(id);PlanChanged("已撤销记录  "+GearCatalog.Name(id)+"    ·    不会操作游戏装备"); return; }
+            if (bought.Remove(id)) { mutedGear.Add(id);EditableArchive?.Item(id,false);PlanChanged("已撤销记录  "+GearCatalog.Name(id)+"    ·    不会操作游戏装备"); return; }
             if (bought.Count>=6) { Say("已购达到六件。先撤销误记，再添加新装备。");return; }
             int[] held=query.Owned;
             int conflict=bought.FirstOrDefault(x=>Incompatible(x,id,held));
             if (conflict>0) { Say("与已记的「"+GearCatalog.Name(conflict)+"」互斥，请先核对已购。");return; }
-            mutedGear.Remove(id);bought.Add(id);
+            mutedGear.Remove(id);bought.Add(id);EditableArchive?.Item(id,true);
             if(GearCatalog.Legendary(id) && !GearCatalog.Boots(id)) firstUnknown=false;
             PlanChanged("已记录第 "+bought.Count+" 件  "+GearCatalog.Name(id)+"    ·    仅作本局规划");
         }
@@ -777,8 +785,12 @@ namespace HexDesk
         private void RecordOffer(Scene scene)
         {
             bool verifying=Tracking && deferRound;
-            if(ledger.Record(verifying?0:query.Round,scene.Cards.Select(c=>c.Id).ToArray(),
-                verifying,clock.ElapsedMilliseconds)) SyncLedger();
+            int round=verifying?0:query.Round;
+            int[] ids=scene.Cards.Select(c=>c.Id).ToArray();
+            long now=clock.ElapsedMilliseconds;
+            if(ledger.Record(round,ids,verifying,now)) SyncLedger();
+            if(processingFrame && !scene.PresentationOnly)
+                EditableArchive?.Offer(query.Round,ids,verifying,now,false,bonusOffer);
         }
         private void SyncLedger()
         {
@@ -940,7 +952,7 @@ namespace HexDesk
                 if(changed)
                 {
                     query.Arrange();library.Arrange();libraryGear.Arrange();
-                    home.Arrange();timeline.Arrange();explorer.Arrange();
+                    home.Arrange();timeline.Arrange();explorer.Arrange();archivePage.Arrange();
                     ledger.Arrange();
                     equipment.Arrange();
                     arsenal.FitLayout();
@@ -985,6 +997,7 @@ namespace HexDesk
         {
             if (disposing)
             {
+                FlushArchive();
                 if(log!=null) { Note(LogEvent.Exit);log.Dispose();log=null; }
                 if(borderRequested){borderRequested=false;borderMode(0);}
                 dataTimer.Dispose();timer.Dispose();overlay.Dispose();follower.Clear();

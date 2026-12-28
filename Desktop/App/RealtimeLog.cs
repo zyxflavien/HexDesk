@@ -14,7 +14,9 @@ namespace HexDesk
 {
     internal enum LogState { Checking, Off, Starting, On, Stopping, WriteFailed, SettingFailed }
     internal enum LogEvent { Enabled, Resumed, Bind, Unbind, Automatic, Pause, Focus, Blur, Moved,
-        Waiting, Handoff, Restore, Reset, Overlay, Context, Scan, Exit }
+        Waiting, Handoff, Restore, Reset, Overlay, Context, Scan, Exit, Settlement }
+    internal enum SettlementStep { GamePending, GameAccepted, GameRejected, GameBlocked,
+        AwaitClient, ClientPending, ClientAccepted, ClientExpired, ClientClosed, Saved, Protected, WriteFailed }
     internal enum LogReason { None, Manual, Changed, Expired, Hidden, Unconfirmed, Layout, Size, Moved, Blur,
         Waiting, Closed, Cancelled, Unreadable, NoOffer, Conflict, Unsupported, Timeout, Drop, Retry, Stop, Fault,
         Full, Partial, DealChanged, Draft, Shop, Owned }
@@ -160,6 +162,7 @@ namespace HexDesk
     {
         internal readonly DateTime Utc=DateTime.UtcNow;
         internal LogEvent Event;
+        internal SettlementStep Step;
         internal LogReason Result,Reason;
         internal LogMode Mode;
         internal LogLayer Layer;
@@ -192,6 +195,11 @@ namespace HexDesk
                 {"event", Event.ToString()}, {"schema",1}
             };
             if(lost!=0)fields["dropped"]=lost;
+            if(Event==LogEvent.Settlement)
+            {
+                fields["step"]=Step.ToString();
+                return fields;
+            }
             if(Reason!=LogReason.None)fields["reason"]=Reason.ToString();
             if(Event==LogEvent.Enabled || Event==LogEvent.Resumed || Event==LogEvent.Exit) return fields;
             fields["hero"]=Hero;
@@ -568,6 +576,12 @@ namespace HexDesk
                 Identity=!query.Confirmed?LogIdentity.Pending:query.Origin==HeroOrigin.Portrait?LogIdentity.Portrait:
                     query.Origin==HeroOrigin.Skills?LogIdentity.Skills:query.Origin==HeroOrigin.Both?LogIdentity.Both:LogIdentity.Manual,
                 Round=query.Round,AutoRound=Tracking,EnabledOverlay=show,Visible=overlay.Visible };
+        }
+        private void TraceResult(SettlementStep step,int ticket=-1)
+        {
+            if(log==null)return;
+            if(ticket<0)ticket=log.Ticket;
+            if(ticket!=0)log.Post(ticket,new LogEntry{Event=LogEvent.Settlement,Step=step});
         }
         private void Note(LogEvent kind,LogReason reason=LogReason.None)
         {

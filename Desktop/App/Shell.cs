@@ -88,18 +88,20 @@ namespace HexDesk
         private readonly Canvas basic=new Canvas{BackColor=Night};
         private readonly Canvas preferences=new Canvas{BackColor=Night};
         private readonly Dictionary<int,ShellButton> sub=new Dictionary<int,ShellButton>();
-        private readonly int[][] sections={new[]{7,0,1,6,3},new[]{10,8,11,5},new[]{9,2},new[]{4,12}};
+        private readonly int[][] sections={new[]{7,0,1,6,3},new[]{10,8,11,5},new[]{13,9,2},new[]{4,12}};
         private int section;
         private Button pauseButton,advancedButton;
         private Label prefStatus,prefHint,logHint;
+        private LogState? lastHintState;
         private string liveStage="",lastHome="";
         private int[] provisional=Array.Empty<int>();
+        private bool freshStart=true;
         private bool IsPaused => target!=null?!automatic:!discover && !waiting;
         private string Stage()
         {
+            if(IsPaused)return freshStart?"未开始":"已暂停";
             if(waiting)return "等待下一局";
             if(target==null)return discover?"等待游戏":"待机";
-            if(!automatic)return "已暂停";
             if(liveStage.Length>0)return liveStage;
             if(!inFront)return "等待前台";
             return managedStage==1?"等待选人":target.MatchClient?"对局中":"识别中";
@@ -122,19 +124,20 @@ namespace HexDesk
                     home.Offers(offerPane?offers.Rows:Array.Empty<int[]>(),offerPane?offers.Verified:Array.Empty<bool>(),query.Owned);
                     home.Present(identified?query.Hero:null,identified,stage,prior?0:query.Round,prior?Array.Empty<int>():query.Owned,
                         compared,identified?plan:null,seen,IsPaused,PortraitHelp,HomeInventory,DraftStatus,
-                        target!=null || discoveryEnabled);
+                        target!=null || discoveryEnabled,freshStart);
                     lastHome=key;
                 }
             }
             if(prefStatus==null)return;
-            prefStatus.Text=IsPaused?"已暂停":stage;
+            prefStatus.Text=stage;
             prefStatus.ForeColor=IsPaused?Gold:Mint;
             prefHint.Text=waiting?"等待下一局，当前没有采集画面。":target==null?
-                (discover?"切回英雄联盟即可，选人和进入对局会自动接上。":discoveryEnabled?"自动切换已暂停，恢复后会重新寻找游戏。":"打开全自动，或在「识别与排障」中手动连接。"):
+                (discover?"切回英雄联盟即可，选人和进入对局会自动接上。":discoveryEnabled?(freshStart?"点击右侧按钮，自动连接前台游戏。":"暂停期间不查看游戏窗口，恢复后继续。"):"打开全自动，或在「识别与排障」中手动连接。"):
                 !automatic?"已暂停识别，保留当前窗口和本局记录。":managedStage==1?"已接上选人客户端。进入游戏后会自动切换。":
                 managedStage==2?"已接上对局。切到其他应用时暂停识别。":"当前使用手动指定的窗口，助手不会主动更换。";
-            pauseButton.Text=IsPaused?"恢复识别":"暂停识别";
+            pauseButton.Text=IsPaused?(freshStart?"开始识别":"恢复识别"):"暂停识别";
             pauseButton.Enabled=target!=null || discoveryEnabled || waiting;
+            lastHintState=log?.State;
             logHint.Text=log==null?"默认关闭。开启后可以在复盘查看时间线。":
                 log.State==LogState.WriteFailed || log.State==LogState.SettingFailed?"记录暂停了。点右侧重试关闭，再检查磁盘权限。":
                 log.State==LogState.On?"仅保存在本机，不含截图、聊天和账号。可在复盘查看。":"默认关闭。开启后记录识别结果，重启也会保留开关。";
@@ -145,35 +148,72 @@ namespace HexDesk
         private bool borderRequested;
         private long borderCheck;
         private Func<int,int> borderMode=CaptureService.BorderMode;
+        private string borderOff;
+        private bool preferBorderless=true, borderAttempted, borderUnsaved;
+        private void ReadBorderPreference(string settings)
+        {
+            borderOff=Path.Combine(settings,"Border.off");
+            try { File.GetAttributes(borderOff); preferBorderless=false; }
+            catch(FileNotFoundException) { preferBorderless=true; }
+            catch(DirectoryNotFoundException) { preferBorderless=true; }
+            catch(Exception) { preferBorderless=false; borderUnsaved=true; }
+            ApplyBorder(0);
+        }
+        // Only a deliberate Start (or enabling the option during recognition)
+        // may ask Windows. Never retry a refusal on a timer or game handoff.
+        private void StartRecognition()
+        {
+            freshStart=false;
+            if(!preferBorderless || borderAttempted || borderOff==null)return;
+            borderAttempted=true;
+            ApplyBorder(borderMode(1));
+        }
         private void ToggleBorder()
         {
-            // Access prompts are only allowed from this explicit click.
-            bool enable=!borderRequested;
-            borderRequested=enable;
-            ApplyBorder(borderMode(enable?1:0));
+            preferBorderless=!preferBorderless;
+            borderAttempted=false;
+            borderUnsaved=false;
+            try
+            {
+                if(preferBorderless) File.Delete(borderOff);
+                else
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(borderOff));
+                    using(File.Open(borderOff,FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read)){}
+                }
+            }
+            catch(Exception) { borderUnsaved=true; }
+            if(!preferBorderless && borderRequested) borderMode(0);
+            ApplyBorder(0);
+            if(preferBorderless && !IsPaused) StartRecognition();
         }
         private void PollBorder()
         {
             if(!borderRequested || clock.ElapsedMilliseconds<borderCheck)return;
-            ApplyBorder(borderMode(2));
+            int code=borderMode(2);
+            if(code==borderState) borderCheck=clock.ElapsedMilliseconds+(code==2?250:1800);
+            else ApplyBorder(code);
         }
         private void ApplyBorder(int code)
         {
             borderCheck=clock.ElapsedMilliseconds+(code==2?250:1800);
             borderState=code;
             borderRequested=code==1 || code==2;
-            borderSwitch.Text="隐藏捕获黄框 · "+(code==1?"开":code==2?"申请中":"关");
+            borderSwitch.Text="隐藏捕获黄框 · "+(!preferBorderless?"关":code==2?"申请中":code<0?"未生效":"开");
+            string status;
             switch(code)
             {
-                case 0:borderHint.Text="使用系统默认边框。开启时可能需要 Windows 许可，仅本次运行有效。";break;
-                case 1:borderHint.Text="已获许可，已请求隐藏。系统仍可能显示边框，关闭可恢复默认。";break;
-                case 2:borderHint.Text="等待 Windows 许可。再次点击可取消隐藏，系统仍可能显示授权窗口。";break;
-                case -1:borderHint.Text="当前 Windows 或捕获组件不支持隐藏黄框，仍可正常识别。";break;
-                case -2:borderHint.Text="系统未授予许可，保留黄框。需要时可再次尝试。";break;
-                case -3:borderHint.Text="系统要求带应用包身份和相应权限的版本，当前版本无法隐藏。";break;
-                default:borderHint.Text="未能确认系统边框状态，请重新尝试或重启助手。";break;
+                case 0:status=!preferBorderless?"使用 Windows 默认边框。":
+                    borderAttempted?"系统未启用无框，保留黄框。":"待授权。开始识别时可能需要同意 Windows 提示。";break;
+                case 1:status="已获授权，无框请求已生效。实际显示由 Windows 决定。";break;
+                case 2:status="等待 Windows 授权。关闭开关可取消隐藏。";break;
+                case -1:status="当前系统不支持隐藏黄框，仍可正常识别。";break;
+                case -2:status="未获授权，保留黄框。关闭后重新开启可重试。";break;
+                case -3:status="系统要求应用包权限，当前版本无法隐藏黄框。";break;
+                default:status="未能确认边框权限，请关闭后重新开启。";break;
             }
-            borderHint.ForeColor=code<0?Gold:Soft;
+            borderHint.Text=status+(borderUnsaved?"  设置未保存。":"");
+            borderHint.ForeColor=code<0 || borderUnsaved?Gold:Soft;
             borderSwitch.AccessibleDescription=borderHint.Text;
             borderSwitch.Invalidate();
         }
@@ -227,7 +267,7 @@ namespace HexDesk
                 int n=i;
                 nav[i]=Add(this,new ShellButton(names[i],()=>SwitchPage(sections[n][0])){Primary=i!=3,Gear=i==3});
             }
-            string[] titles={"本局卡片","本局出装","选人与记录","对局工具","常用设置","装备图鉴","按轮补记","本局概览","查海克斯","时间线","英雄与海克斯","出装试配","识别与排障"};
+            string[] titles={"本局卡片","本局出装","选人与记录","对局工具","常用设置","装备图鉴","按轮补记","本局概览","查海克斯","时间线","英雄与海克斯","出装试配","识别与排障","自动复盘"};
             foreach(int n in sections.SelectMany(x=>x))
                 sub[n]=Add(this,new ShellButton(titles[n],()=>SwitchPage(n)));
             home.Navigate+=n=>{
@@ -264,7 +304,7 @@ namespace HexDesk
                     g.DrawLines(p,new[]{new Point(D(23),D(32)),new Point(D(33),D(27)),new Point(D(41),D(32)),new Point(D(51),D(26))});
                 }
                 Fill(g,Gold,new Rectangle(D(35),D(19),D(5),D(5)));
-                Write(g,"2.1.6",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
+                Write(g,"2.1.10",new Rectangle(D(162),D(10),D(78),D(38)),Gold,13,true);
             };
         }
         private void SetUpPreferences()
@@ -284,34 +324,39 @@ namespace HexDesk
             pauseButton=Btn(active,"暂停识别",PauseFromHome);Put(pauseButton,597,22,139,44);
             pauseButton.BackColor=Selected;pauseButton.ForeColor=Mint;
             var rows=Add(preferences,new Canvas());
-            Put(rows,0,157,760,305);
+            const int row=54;
+            Put(rows,0,150,760,row*6);
             rows.Paint+=(s,e)=>{
-                for(int i=1;i<=4;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(61*i),rows.Width-D(48),Math.Max(1,D(1))));
+                for(int i=1;i<6;i++)Fill(e.Graphics,Stroke,new Rectangle(D(24),D(row*i),rows.Width-D(48),Math.Max(1,D(1))));
             };
-            string[] name={"全自动","实时日志","隐藏捕获黄框","自动更新数据","界面大小"};
-            string[] desc={"自动连接选人和对局窗口，重启后保留开关。","","","","只调整助手窗口，不改变游戏和浮窗。"};
-            for(int i=0;i<5;i++)
+            string[] name={"全自动","自动复盘","实时日志","隐藏捕获黄框","自动更新数据","界面大小"};
+            string[] desc={"开始识别后，自动连接选人和对局。每次打开助手都先暂停。","","","","","只调整助手窗口，不改变游戏和浮窗。"};
+            for(int i=0;i<name.Length;i++)
             {
-                int top=i*61;
-                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+3,320,29);
+                int top=i*row;
+                Put(Caption(rows,name[i],Ink.Text,16,true),24,top+2,320,26);
                 var hint=Caption(rows,desc[i],Soft,13);
-                Put(hint,24,top+30,i==4?425:575,28);
-                if(i==2)borderHint=hint;
-                if(i==1)logHint=hint;
-                if(i==3)autoHint=hint;
+                Put(hint,24,top+27,i==5?425:575,24);
+                if(i==1)archiveHint=hint;
+                if(i==2)logHint=hint;
+                if(i==3)borderHint=hint;
+                if(i==4)autoHint=hint;
             }
-            Add(rows,discoveryButton);Put(discoveryButton,618,8,121,44);
-            Add(rows,logSwitch);Put(logSwitch,618,69,121,44);
-            borderSwitch=new ShellButton("隐藏捕获黄框 · 关",ToggleBorder){Toggle=()=>borderState==1};
+            Add(rows,discoveryButton);Put(discoveryButton,618,5,121,44);
+            archiveSwitch=Add(rows,new ShellButton("",ToggleArchive){Toggle=()=>archiveEnabled,AccessibleName="自动复盘"});
+            Put(archiveSwitch,618,row+5,121,44);
+            ArchiveHint();
+            Add(rows,logSwitch);Put(logSwitch,618,row*2+5,121,44);
+            borderSwitch=new ShellButton("隐藏捕获黄框 · 关",ToggleBorder){Toggle=()=>preferBorderless};
             borderSwitch.AccessibleName="隐藏捕获黄框";
-            Add(rows,borderSwitch);Put(borderSwitch,618,130,121,44);
+            Add(rows,borderSwitch);Put(borderSwitch,618,row*3+5,121,44);
             ApplyBorder(0);
             autoData=Add(rows,new ShellButton("自动更新数据",ToggleAutoData){Toggle=()=>AkStore.AutoEnabled,AccessibleName="自动更新数据"});
-            Put(autoData,618,191,121,44);
+            Put(autoData,618,row*4+5,121,44);
             for(int i=0;i<zoom.Length;i++)
             {
                 Add(rows,zoom[i]);
-                Put(zoom[i],504+i*78,255,75,39);
+                Put(zoom[i],504+i*78,row*5+8,75,39);
             }
             advancedButton=Btn(preferences,"识别与排障   ›",()=>SwitchPage(12));
             Put(advancedButton,597,476,163,42);advancedButton.ForeColor=Mint;
@@ -369,6 +414,7 @@ namespace HexDesk
                 SyncPanels();
                 Say(section==1?"资料试配  ·  不影响本局英雄、已选和出装":index==2 && benchNote.Length>0?benchNote:
                     index==7?"只识别前台窗口，不保存画面。":section==3?"设置  ·  仅在本机生效":ShortContext());
+                if(index==13) ShowArchive();
                 if(index==9)
                 {
                     try { timeline.Reload(); }

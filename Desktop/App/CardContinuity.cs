@@ -74,7 +74,9 @@ namespace HexDesk
         {
             Clear();
             owner=source; area=bounds; layout=scene.Cards.Count;
-            bool safe=!source.Synthetic && !scene.PracticeSurface && scene.Partial==null && (layout==3 || layout==4) &&
+            bool safe=source!=null && !source.Synthetic && !scene.PracticeSurface && !scene.DraftContext &&
+                scene.Partial==null && (layout==3 || layout==4) && VisionService.SafeRefresh(frame) &&
+                (frame.CardLayout==0 || frame.CardLayout==layout) &&
                 scene.Owned.Count==0 && !scene.Shop && scene.Heroes.Count==0 && frame.Bench.Count==0 &&
                 !scene.Status.Contains("冲突") && !scene.Status.Contains("演示") &&
                 frame.Width==bounds.Width && frame.Height==bounds.Height;
@@ -137,14 +139,17 @@ namespace HexDesk
             if (cards==null || now>=deadline || now>=Math.Max(fullUntil,pairUntil) ||
                 f==null || area.Size!=new Size(f.Width,f.Height) || !VisionService.SafeRefresh(f) ||
                 (f.CardLayout!=0 && f.CardLayout!=layout) || pair==null || pair.Partial==null ||
-                pair.Partial.Columns!=layout || pair.Partial.Independent || pair.Cards.Count<2 || pair.Cards.Count>=layout ||
+                pair.Partial.Columns!=layout || pair.Partial.Independent || !pair.Partial.From(f) ||
+                pair.Cards.Count<2 || pair.Cards.Count>=layout ||
                 !pair.Partial.Valid(pair,f.Width,f.Height)) return false;
             var slots=Map(pair);
             if(slots==null || (geometryOnly && f.CardLayout!=layout)) return false;
             if (now>=fullUntil && (f.CardLayout!=layout || pairSlots==null || !pairSlots.SequenceEqual(slots))) return false;
             Remember(pair,slots,now);
             pairUntil=f.CardLayout==layout?now+LifeMs:fullUntil;
-            expiry=deadline=pairUntil;
+            // A newly verified overlay can outlive the old positional anchor.
+            // PairReference still checks fullUntil/pairUntil, never this display budget alone.
+            expiry=deadline=Math.Max(pairUntil,now+PartialMs);
             return true;
         }
         // Absorb a single transient OCR/layout dropout without blinking the overlay,
@@ -157,22 +162,10 @@ namespace HexDesk
                 !Ambiguous(scene) || scene.Status.Contains("标点") || !VisionService.SafeRefresh(f)) return false;
             // A live but unreadable panel can already be a new roll. The old
             // all-column score layer is unsafe; let WatchLayout show a notice.
-            if(f.CardLayout!=0 || f.CardText.Count!=0 || (f.IconScores!=null && f.IconScores.Count!=0)) return false;
-            var known=Labels();
-            if (f.Lines!=null)
-            {
-                foreach (var line in f.Lines)
-                {
-                    if (line==null || string.IsNullOrEmpty(line.Text)) continue;
-                    string token=Key(line.Text);
-                    // A lone old title proves nothing about the unseen slots.
-                    if(cards.Any(c=>Math.Abs((line.X+line.Width*.5)/f.Width-c.X)<.12*f.Height/f.Width &&
-                        Math.Abs((line.Y+line.Height*.5)/f.Height-c.TitleCenter)<=.026)) return false;
-                    if (token.Contains("选择皮肤") || token.Contains("皮肤选择") || token.Contains("选择你的皮肤") ||
-                        token.Contains("更换皮肤") || token=="已锁定" || token=="调整符文") return false;
-                    if (token.Length>0 && known.Contains(token)) return false;
-                }
-            }
+            // Ordinary HUD text outside the title row is positive evidence
+            // of a changed scene, not an empty OCR result. Never hold over it.
+            if(f.CardLayout!=0 || f.CardText.Count!=0 || f.IconScores==null || f.IconScores.Count!=0 ||
+                f.Lines.Count!=0 || f.HudRaw>0 || f.Level!=0) return false;
             holdMisses++;
             quickMisses++;
             expiry=neutralUntil=deadline=Math.Min(fullUntil,Math.Min(deadline,now+HoldMs));
@@ -202,7 +195,8 @@ namespace HexDesk
         }
         internal static bool Ambiguous(Scene scene)
         {
-            return scene!=null && scene.Cards.Count==0 && scene.Owned.Count==0 && scene.Heroes.Count==0 && !scene.Shop &&
+            return scene!=null && !scene.DraftContext && !scene.PracticeSurface && scene.Partial==null &&
+                scene.Cards.Count==0 && scene.Owned.Count==0 && scene.Heroes.Count==0 && !scene.Shop &&
                 (scene.Status=="画面中未识别到文字" || scene.Status=="未确认场景，请手动核对" ||
                     scene.Status=="同名卡标点未确认，请手动核对");
         }
@@ -217,7 +211,7 @@ namespace HexDesk
                 f.Width!=bounds.Width || f.Height!=bounds.Height ||
                 (f.CardLayout!=3 && f.CardLayout!=4) || partial==null || partial.Partial==null ||
                 !partial.Partial.Independent || partial.Partial.Columns!=f.CardLayout ||
-                (partial.Partial.Isolated && !partial.Partial.From(f)) ||
+                !partial.Partial.From(f) ||
                 !partial.Partial.Valid(partial,f.Width,f.Height))
                 return false;
             // A matching independent pair should not destroy a still-valid
@@ -262,7 +256,7 @@ namespace HexDesk
                         Math.Abs((f.Lines[0].X+f.Lines[0].Width*.5)/f.Width-c.X)<=.0181 &&
                         Math.Abs((f.Lines[0].Y+f.Lines[0].Height*.5)/f.Height-c.TitleCenter)<=.025);
                 if(lone && neutralUntil==0) neutralUntil=Math.Min(fullUntil,now+HoldMs);
-                if((lone || f.Lines.Count==0) && now<neutralUntil)
+                if((lone || (f.Lines.Count==0 && f.HudRaw==0 && f.Level==0)) && now<neutralUntil)
                 {
                     // Only a scoreless notice, bounded by the first occlusion.
                     // Monitor replaces the entire previous layer on this path.

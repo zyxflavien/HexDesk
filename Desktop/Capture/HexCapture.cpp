@@ -1077,6 +1077,159 @@ void lockCaptions(OcrEngine const& engine, Buffer const& bgra,int w,int h,
         emit(line.text.c_str(),left+s.x,-1-top,s.width,height);
     }
 }
+namespace outcome {
+int meaning(std::wstring const& key) {
+    if (key==L"胜利" || key==L"勝利" || key==L"VICTORY") return 1;
+    if (key==L"失败" || key==L"失敗" || key==L"DEFEAT") return 2;
+    return 0;
+}
+
+bool button(std::wstring const& key) {
+    return key==L"继续" || key==L"继续游戏" || key==L"退出游戏" ||
+           key==L"返回大厅" || key==L"再来一局" || key==L"CONTINUE" ||
+           key==L"EXITGAME" || key==L"RETURNTOLOBBY" || key==L"PLAYAGAIN";
+}
+
+bool titleBox(TextBox const& l,int w,int h) {
+    const double y=l.y+l.h*.5;
+    return std::abs(l.x+l.w*.5-w*.5)<=.105*h && y>=.255*h && y<=.60*h &&
+           l.h>=.031*h && l.h<=.205*h && l.w>=1.08*l.h &&
+           l.w<=(l.text.size()>2 ? 11.0 : 4.5)*l.h;
+}
+
+bool adjacent(TextBox const& a,TextBox const& b) {
+    int size=std::max(a.h,b.h);
+    return std::abs(a.y+.5*a.h-b.y-.5*b.h)<=.45*size &&
+           std::max(a.x,b.x)-std::min(a.x+a.w,b.x+b.w)<=size;
+}
+
+// Inspect the primary boxes only. No pixel walk on a normal HUD frame.
+bool needed(std::vector<TextBox> const& lines,int w,int h,bool& latin) {
+    if (h<480 || w<h || w>4*h || lines.empty() || lines.size()>512) return false;
+    bool action=false, large=false, complete=false;
+    for (auto const& l:lines) {
+        double x=std::abs(l.x+l.w*.5-w*.5), y=l.y+l.h*.5;
+        if (l.h<.010*h || l.text.size()>28 || x>.15*h) continue;
+        if (y>=.52*h && y<=.92*h && l.h<=.068*h && l.w<=.48*h) {
+            auto label=voteKey(l.text);
+            if (x<=.095*h && l.w>=1.1*l.h && button(label)) {
+                action=true;
+                if (label.front()<128) latin=true;
+                continue;
+            }
+            if (label==L"继" || label==L"CONT" || label==L"CON") {
+                for (auto const& b:lines) {
+                    if (b.x<l.x+l.w-.05*l.h || !adjacent(l,b) ||
+                        std::abs(l.h-b.h)>.30*l.h || std::abs(l.y-b.y)>.25*l.h ||
+                        std::abs(l.x+b.x+b.w-w)>.19*h || b.text.size()>12) continue;
+                    if (button(label+voteKey(b.text))) {
+                        action=true;
+                        if (label.front()<128) latin=true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (y<.255*h || y>.60*h || l.h<.031*h || l.h>.205*h) continue;
+        auto key=voteKey(l.text);
+        if (std::count_if(key.begin(),key.end(),[](wchar_t c){ return c>=L'A' && c<=L'Z'; })>=3)
+            latin=true;
+        if (meaning(key) && titleBox(l,w,h)) { complete=true; continue; }
+        if (large || key.empty() || key.size()>10 || l.h<.049*h || x>.095*h ||
+            l.w<.55*l.h || l.w>std::min(.89*h,9.0*l.h) ||
+            key.find_first_of(L"0123456789:：%")!=std::wstring::npos) continue;
+        large=std::none_of(lines.begin(),lines.end(),[&](auto const& b) {
+            return &l!=&b && adjacent(l,b);
+        });
+    }
+    return large || (action && !complete);
+}
+
+// Read the central banner at two bounded sizes. Never infer a word from
+// colour, a substring, a button, or an incomplete recognition.
+void supplement(OcrEngine const& engine,Buffer const& image,int w,int h,
+                LineSink emit,ULONGLONG deadline,bool latin) {
+    auto now=GetTickCount64();
+    if (now+500>=deadline) return;
+    const auto stop=std::min(deadline-400,now+240);
+    const int half=std::min(w*39/100,h*58/100), left=w/2-half, top=h*19/100;
+    const int width=2*half, height=h*47/100;
+    Buffer crop(width*height*4);
+    crop.Length(crop.Capacity());
+    for(int y=0;y<height;y++)
+        memcpy(crop.data()+4*y*width,image.data()+4*((top+y)*w+left),4*width);
+    unsigned seen=0;
+    for (int pass=0;pass<2 && seen!=3 && GetTickCount64()+30<stop;pass++) {
+        int scale=pass ? 860 : 585;
+        int ow=width*scale/h, oh=height*scale/h;
+        auto part=resizePixels(crop,width,height,ow,oh);
+        if (pass) {
+            auto p=part.data();
+            // A fading banner can be much dimmer than the still-visible
+            // action button. Estimate the white point inside the title band.
+            int cut=125;
+            if (!latin) {
+                std::array<int,256> histogram{};
+                int count=0;
+                for (int y=oh/5;y<oh*4/5;y+=2) for (int x=ow/4;x<ow*3/4;x+=2) {
+                    auto q=p+4*(y*ow+x);
+                    ++histogram[(q[0]+2*q[1]+q[2])/4];
+                    ++count;
+                }
+                int high=255;
+                for (int n=0;high>0 && (n+=histogram[high])<count/40;--high) {}
+                cut=std::clamp(high*2/3,63,125);
+            }
+            for(int i=0;i<ow*oh;i++,p+=4) {
+                int lum=(p[0]+2*p[1]+p[2])/4;
+                p[0]=p[1]=p[2]=BYTE(std::clamp(128+(cut-lum)*3,0,255));
+            }
+        }
+        OcrEngine reader=engine;
+        if (pass && latin) {
+            try {
+                auto en=OcrEngine::TryCreateFromLanguage(winrt::Windows::Globalization::Language(L"en-US"));
+                if (en) reader=en;
+            } catch (hresult_error const&) {} // English language packs are optional.
+        }
+        auto local=boxes(readText(reader,part,ow,oh,stop),width,height,ow,oh);
+        if (local.size()>64) continue;
+        for (auto& l:local) l.text=voteKey(l.text);
+        for (auto const& l:local) {
+            if (l.text.empty() || l.text.size()>7) continue;
+            TextBox candidate=l;
+            TextBox const* second=nullptr;
+            if (!meaning(candidate.text)) {
+                for (auto const& b:local) {
+                    if (b.x<l.x+l.w-.06*l.h || !adjacent(l,b) ||
+                        std::abs(b.h-l.h)>.28*l.h || std::abs(b.y-l.y)>.25*l.h ||
+                        !meaning(l.text+b.text)) continue;
+                    second=&b;
+                    candidate.text+=b.text;
+                    candidate.w=b.x+b.w-l.x;
+                    candidate.y=std::min(l.y,b.y);
+                    candidate.h=std::max(l.y+l.h,b.y+b.h)-candidate.y;
+                    break;
+                }
+            }
+            int result=meaning(candidate.text);
+            if (!result || (seen&result) || candidate.x<=1 || candidate.y<=1 ||
+                candidate.x+candidate.w>=width-1 || candidate.y+candidate.h>=height-1) continue;
+            if (std::any_of(local.begin(),local.end(),[&](auto const& b){
+                return &l!=&b && second!=&b && adjacent(candidate,b);
+            })) continue;
+            candidate.x+=left;
+            candidate.y+=top;
+            if (!titleBox(candidate,w,h)) continue;
+            // Both axes negative are reserved for this stream. Keep one box
+            // per meaning, including an opposite reading for conflict checks.
+            emit(candidate.text.c_str(),-1-candidate.x,-1-candidate.y,candidate.w,candidate.h);
+            seen|=result;
+        }
+    }
+}
+}
+
 void recognize(Buffer const& bgra, int w, int h, LineSink emit, ULONGLONG deadline) {
     auto p = bgra.data();
     auto n = bgra.Length();
@@ -1112,6 +1265,9 @@ void recognize(Buffer const& bgra, int w, int h, LineSink emit, ULONGLONG deadli
     }
     auto lines=boxes(result,w,h,ow,oh);
     auto layout=locatePanels(bgra,w,h);
+    bool retryOutcome=false, latin=false;
+    try { retryOutcome=!layout.row.count && outcome::needed(lines,w,h,latin); }
+    catch (...) {} // This optional path must never invalidate the main recognition.
     try { recoverTitles(engine,bgra,w,h,lines,deadline,layout); }
     catch (hresult_error const&) {} // Preserve the main pass when refinement is unavailable.
     catch (const wchar_t*) {} // A local OCR timeout only drops the supplemental row.
@@ -1124,6 +1280,10 @@ void recognize(Buffer const& bgra, int w, int h, LineSink emit, ULONGLONG deadli
     try { descriptions(engine,bgra,w,h,lines,emit,deadline,layout); }
     catch (hresult_error const&) {}
     catch (const wchar_t*) {} // Optional description OCR never invalidates titles.
+    if (retryOutcome) {
+        try { outcome::supplement(engine,bgra,w,h,emit,deadline,latin); }
+        catch (...) {} // Keep all original lines on timeout or unavailable refinement.
+    }
 }
 std::wstring diagnostics() {
     std::wstring s;

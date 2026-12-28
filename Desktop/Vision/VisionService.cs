@@ -650,7 +650,9 @@ namespace HexDesk
         };
         private static readonly string[] PartialConflicts = {
             "选择英雄", "选择你的英雄", "英雄选择", "锁定英雄", "点击锁定", "备战席", "交换英雄",
-            "重新随机", "待选英雄", "正在选用", "对手", "结算", "再来一局", "游戏结束"
+            "重新随机", "待选英雄", "正在选用", "对手", "结算", "再来一局", "游戏结束",
+            "选择皮肤", "皮肤选择", "选择你的皮肤", "更换皮肤", "调整符文", "返回大厅",
+            "ITEMSHOP", "SCOREBOARD", "CHAMPIONSELECT", "RETURNTOLOBBY"
         };
 
         private static bool HasShopSignal(IEnumerable<string> tokens)
@@ -671,6 +673,7 @@ namespace HexDesk
         internal static bool SafeRefresh(ScanFrame frame,bool allowOwned=false)
         {
             if (frame==null || !string.IsNullOrEmpty(frame.Error) || frame.Bench==null || frame.Bench.Count!=0 ||
+                frame.SkinText.Count!=0 || Array.Exists(frame.BenchSlots,id=>id!=0) ||
                 frame.Width<320 || frame.Width>32768 || frame.Height<180 || frame.Height>32768 ||
                 frame.Lines==null || frame.Lines.Count>1024 || frame.CardText==null || frame.CardText.Count>256) return false;
             var shopControls = new HashSet<string>();
@@ -686,6 +689,8 @@ namespace HexDesk
                     if (text.Contains(word)) shopControls.Add(word);
                 if (shopControls.Count>=2) return false;
                 if (text=="胜利" || text=="失败" || text=="继续" || text=="退出游戏" ||
+                    text=="已锁定" || text=="SHOP" || text=="VICTORY" || text=="DEFEAT" ||
+                    text=="CONTINUE" || text=="EXITGAME" ||
                     text.Contains("接受对局") || text.Contains("寻找对局") || text.Contains("计分板") ||
                     text.Contains("记分板") || text.Contains("组队大厅") || text.Contains("开始游戏") ||
                     text.Contains("模拟卡面") || text.Contains("进入队列") || text.Contains("房间设置") ||
@@ -787,6 +792,8 @@ namespace HexDesk
                 if(PracticeSurface(boxes) || HasShopSignal(boxes.Select(b=>b.Token)))return null;
                 var slots=new Hit[n];
                 var blocked=new bool[n];
+                var contested=new bool[n];
+                var ids=new HashSet<int>();
                 var unreadable=new int[n];
                 bool same=false;
                 foreach(var b in boxes)
@@ -808,7 +815,7 @@ namespace HexDesk
                         }
                         continue;
                     }
-                    if(slot<0 || b.Y<.12*h || b.Y>.81*h ||
+                    if(!ids.Add(id) || slot<0 || b.Y<.12*h || b.Y>.81*h ||
                         b.X<.055*w || b.X>.945*w || b.Height>.1*h || b.Right-b.Left>.33*w)return null;
                     if(independent)
                     {
@@ -826,26 +833,42 @@ namespace HexDesk
                         if(!independent || blocked[slot] || Math.Abs(other.Y-b.Y)>.014*h ||
                             Math.Abs(other.X-b.X)>.027*h || other.Left>=b.Right || b.Left>=other.Right)
                             return null;
-                        blocked[slot]=true;
+                        contested[slot]=blocked[slot]=true;
                         continue;
                     }
                     slots[slot]=new Hit{Id=id,Box=b,Repaired=fuzzy};
                 }
 
-                var found=slots.Where(t=>t!=null).ToArray();
-                if(found.Length<(independent?1:2) || found.Select(t=>t.Id).Distinct().Count()!=found.Length ||
+                // Overlapping old/new titles in one native panel are not a
+                // baseline or font-size reference for the unaffected columns.
+                var found=slots.Where((t,i)=>t!=null && !contested[i]).ToArray();
+                if(found.Length<(independent?1:2) ||
                     found.Max(t=>t.Box.Height)>1.6f*found.Min(t=>t.Box.Height) ||
                     found.Max(t=>t.Box.Top)-found.Min(t=>t.Box.Top)>.027*h ||
                     (independent && found.Max(t=>t.Box.Y)-found.Min(t=>t.Box.Y)>.014*h))return null;
                 for(int i=1;i<found.Length;i++)if(found[i-1].Box.Right>=found[i].Box.Left)return null;
                 var result=new Scene();
                 var evidence=CardFusion.Columns(f);
+                bool restricted=evidence==null && independent && contested.Count(v=>v)==1;
+                if(restricted)
+                {
+                    // The fusion pass rejects the entire row on a double title.
+                    // Discard only that column's title band, never a competing
+                    // icon or description. Only exact, corroborated hits may
+                    // benefit from the second pass. No completion or extra IDs.
+                    float x=xs[Array.IndexOf(contested,true)]*w;
+                    var local=new ScanFrame { Width=w,Height=h,CardLayout=n,
+                        CardText=f.CardText, IconScores=f.IconScores,
+                        Lines=f.Lines.Where(l=>Math.Abs(l.X+.5*l.Width-x)>.027*h ||
+                            Math.Abs(l.Y+.5*l.Height-.41*h)>.028*h).ToList() };
+                    evidence=CardFusion.Columns(local);
+                }
                 bool alone=false,isolated=false;
                 for(int i=0;i<n;i++)
                 {
                     var hit=slots[i];
                     var column=evidence==null?null:evidence[i];
-                    if(hit==null || blocked[i] || !CurrentTitle(f,lex,hit,n*10+i,independent?column:null) ||
+                    if(hit==null || blocked[i] || !CurrentTitle(f,lex,hit,n*10+i,independent && !restricted?column:null) ||
                         (column!=null && column.Conflict))continue;
                     if(column!=null && column.Exact==hit.Id && column.Alone)alone=true;
                     if(lex.Cards.ContainsKey(hit.Box.Token+"!"))isolated=true;
@@ -856,7 +879,7 @@ namespace HexDesk
                 // Require a literal title anchor. Never promote this overlay
                 // to a full result, even if all the remaining columns agree.
                 bool near=false;
-                if(independent && evidence!=null && result.Cards.Count>0)
+                if(independent && !restricted && evidence!=null && result.Cards.Count>0)
                 {
                     var more=new List<SeenCard>();
                     for(int i=0;i<n;i++)

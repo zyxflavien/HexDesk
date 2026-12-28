@@ -45,6 +45,8 @@ namespace HexDesk
         internal readonly int[] BenchDirect = new int[10], BenchSupport = new int[10];
         public Dictionary<int, Dictionary<int, float>> IconScores = new Dictionary<int, Dictionary<int, float>>();
         internal readonly List<OcrLine> SkinText = new List<OcrLine>();
+        // Same-frame title evidence for MatchOutcome only. Never merge with Lines.
+        internal readonly List<OcrLine> OutcomeText = new List<OcrLine>();
         public List<OcrLine> CardText = new List<OcrLine>();
         public int CardLayout;
         // Final consumption occurs once per frame on the UI thread, not in
@@ -254,8 +256,17 @@ namespace HexDesk
                     if (text == "" && y == 0 && h == 0 && (w == 3 || w == 4)) frame.CardLayout = w;
                     return;
                 }
-                // Negative X is reserved for local description lines. No change
-                // to the title OCR collection or to the native function signature.
+                // Both negative is a separate channel. A single negative axis
+                // still denotes descriptions (X) or champion-select labels (Y).
+                if (x < 0 && y < 0)
+                {
+                    if (x >= -10000 && y >= -10000 && w > 0 && h > 0 &&
+                        w <= 10001+x && h <= 10001+y && frame.OutcomeText.Count < 2 &&
+                        (text == "胜利" || text == "勝利" || text == "失败" || text == "失敗" ||
+                         text == "VICTORY" || text == "DEFEAT"))
+                        frame.OutcomeText.Add(new OcrLine { Text=text, X=-1-x, Y=-1-y, Width=w, Height=h });
+                    return;
+                }
                 var target = y < 0 ? frame.SkinText : x < 0 ? frame.CardText : frame.Lines;
                 target.Add(new OcrLine { Text = JoinHan(text), X = x < 0 ? -1-x : x,
                     Y = y < 0 ? -1-y : y, Width = w, Height = h });
