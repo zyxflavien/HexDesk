@@ -74,11 +74,11 @@ namespace HexDesk
             CancelScan();
         }
 
-        private void ResetClick()
+        private void ResetClick(bool invalidate=true)
         {
             // A read already in flight cannot restore an expired or aborted
             // refresh. Leave the monitor generation untouched for other features.
-            if(clickWindow!=null)clickEpoch++;
+            if(invalidate && clickWindow!=null)clickEpoch++;
             clickTimer.Stop();intent.Reset();refreshRelease=clickQueued=false;
             clickWindow=null;clickArea=Rectangle.Empty;
             clickGeneration=clickHero=clickRound=0;clickBirth=0;
@@ -110,9 +110,15 @@ namespace HexDesk
         private void SampleClick()
         {
             long now=clock.ElapsedMilliseconds;
+            // The previous panel may expire while a newer scan is in flight.
+            // Stop input immediately. Only an untouched panel can yield to that
+            // scan without cancelling its ticket. No old evidence is carried.
+            bool idleOffer=busy && readingVersion==generation && intent.Armed &&
+                !intent.NeedsPoint && !intent.RefreshPending;
             if(!intent.CanSample(now))
             {
-                if(!intent.Pending || !ClickFront())ResetClick();
+                if(!intent.Pending)ResetClick(!idleOffer || !ClickFront());
+                else if(!ClickFront())ResetClick();
                 return;
             }
             if(!ClickFront()){ResetClick();return;}
@@ -169,7 +175,7 @@ namespace HexDesk
                 scene.PresentationOnly || scene.DraftContext || f.OutcomeText.Count!=0)
             {ResetClick();return PickCheck.SceneBlocked;}
             bool full=f.CardLayout!=0 && f.CardLayout==scene.Cards.Count && ReliableDeal(f,scene,area);
-            if(!full && !intent.Pending && !intent.NeedsPoint){ResetClick();return PickCheck.OfferUnclear;}
+            if(!full && !intent.Pending && !intent.NeedsPoint){ResetClick();return PickCheck.LayoutBlocked;}
             int[] held=query.Owned;
             if(held.Length>=Book.MaxOwned || full && scene.Cards.Any(c=>held.Contains(c.Id) || query.IgnoredHud(c.Id)))
             {ResetClick();return PickCheck.Conflict;}
@@ -181,7 +187,7 @@ namespace HexDesk
             {ResetClick();return PickCheck.ContextBlocked;}
             if(clickWindow==null)
             {
-                if(!full)return PickCheck.OfferUnclear;
+                if(!full)return PickCheck.LayoutBlocked;
                 clickWindow=target;clickArea=area;clickGeneration=generation;
                 clickHero=query.Hero.Id;clickRound=query.Round;
                 clickBirth=birth;
@@ -211,11 +217,12 @@ namespace HexDesk
             if(!intent.Armed && !intent.Pending)
             {
                 ResetClick();
-                return offer?PickCheck.OfferUnclear:PickCheck.Conflict;
+                return !offer?PickCheck.Conflict:!full?PickCheck.LayoutBlocked:
+                    clock.ElapsedMilliseconds-started>=FreshOfferMs?PickCheck.StaleOffer:PickCheck.OfferUnclear;
             }
             clickTimer.Interval=intent.Armed?16:80;
             clickTimer.Start();
-            return !full?PickCheck.NoProof:intent.Armed && !intent.RefreshPending?PickCheck.OfferReady:PickCheck.OfferUnclear;
+            return !full?PickCheck.NoProof:intent.Armed && !intent.RefreshPending && intent.ReadyCount>0?PickCheck.OfferReady:PickCheck.OfferUnclear;
         }
     }
 

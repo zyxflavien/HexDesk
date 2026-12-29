@@ -263,6 +263,8 @@ namespace HexDesk
             internal WindowTarget Client;
             internal Rectangle Bounds;
             internal int Checks;
+            internal SettlementStep? Notice;
+            internal int NoticeTicket;
         }
         private ClientReceipt receipt;
         private WindowTarget knownClient;
@@ -298,8 +300,9 @@ namespace HexDesk
             journal.ResultProtected=true;
             ClearSettlement();ResetOutcome();
         }
-        private void ClearSettlement()
+        private void ClearSettlement(SettlementStep step=SettlementStep.ClientClosed,int ticket=-1)
         {
+            if(receipt!=null)TraceResult(step,ticket);
             played=null;playedBirth=lastPlay=0;
             receipt=null;clientResult.Reset();
         }
@@ -321,8 +324,8 @@ namespace HexDesk
             if(r==null)return false;
             if(archiveEnabled && !closing && continuous && discover && matchEnded && now<r.Until &&
                 journal==r.Game && sessionKey==r.Game.Key && r.Game.AwaitingResult)return true;
-            TraceResult(now>=r.Until?SettlementStep.ClientExpired:SettlementStep.ClientClosed);
-            ClearSettlement();return false;
+            ClearSettlement(now>=r.Until?SettlementStep.ClientExpired:SettlementStep.ClientClosed);
+            return false;
         }
         private void ClientIdentity(WindowTarget client,long birth)
         {
@@ -331,34 +334,24 @@ namespace HexDesk
                 if(birth<=0 || birth>=receipt.Exit || receipt.Client!=null &&
                     (!receipt.Client.SameAs(client) || birth!=receipt.ClientBorn))
                 {
-                    ClearSettlement();TraceResult(SettlementStep.ClientClosed);
+                    ClearSettlement(SettlementStep.ClientIdentityChanged);
                 }
                 else { receipt.Client=client;receipt.ClientBorn=birth; }
             }
             if(birth>0 && (managedStage!=2 || knownClient==null))
             {knownClient=client;knownClientBirth=birth;}
         }
-        private static bool LeftSummary(ScanFrame f)
+        // A neutral client page never counts as a vote or extends the receipt.
+        private int WaitForSummary(SettlementStep reason,int ticket)
         {
-            foreach(var l in f.Lines)
+            clientResult.Reset();
+            if(ticket!=0 && (receipt.Notice!=reason || receipt.NoticeTicket!=ticket))
             {
-                if(l==null || l.Text==null || l.Text.Length>48)continue;
-                switch(CleanDraft(l.Text).ToUpperInvariant())
-                {
-                    case "开始游戏":case "进入队列":case "寻找对局":case "接受对局":case "组队大厅":
-                    case "房间设置":case "正在进入游戏":case "历史战绩":case "对战记录":case "比赛记录":
-                    case "战绩查询":case "对局历史":case "个人资料":case "生涯":case "重新连接":
-                    case "大厅":case "匹配成功":case "排队中":case "组队房间":case "准备就绪":case "正在匹配":
-                    case "最近对局":case "最近比赛":case "对局记录":case "比赛详情":case "对局详情":case "下载回放":
-                    case "重新开始对局":case "重开":case "对局取消":case "对局已取消":case "比赛取消":
-                    case "选择皮肤":case "更换皮肤":case "选择你的皮肤":case "英雄选择":case "无效对局":
-                    case "LOBBY":case "HISTORY":case "VIEWREPLAY":case "GAMEDETAILS":case "MATCHDETAILS":
-                    case "REMAKE":case "RECENTGAMES":case "RECENTMATCHES":case "MATCHFOUND":
-                    case "MATCHHISTORY":case "PROFILE":case "FINDMATCH":case "RECONNECT":
-                    case "ACCEPTMATCH":case "INQUEUE":case "CHAMPIONSELECT":return true;
-                }
+                receipt.Notice=reason;
+                receipt.NoticeTicket=ticket;
+                TraceResult(reason,ticket);
             }
-            return false;
+            return 0;
         }
         // Reuse only the ordinary verified client frame. The receipt is bound
         // once, is not persisted and carries no game candidates or pixel data.
@@ -372,30 +365,38 @@ namespace HexDesk
                 selected.Synthetic || r.Client==null || !selected.SameAs(r.Client) ||
                 f==null || scene==null || !string.IsNullOrEmpty(f.Error) ||
                 f.Width!=area.Width || f.Height!=area.Height)
-            {clientResult.Reset();return 0;}
-            if(scene.DraftContext || scene.PracticeSurface || scene.PresentationOnly || scene.StrongDraft ||
-                scene.Cards.Count!=0 || scene.Shop || scene.Partial!=null || f.CardLayout!=0 || f.Bench.Count!=0 ||
-                scene.Status.Contains("冲突") || LeftSummary(f))
-            {ClearSettlement();TraceResult(SettlementStep.ClientClosed,ticket);return 0;}
+                return WaitForSummary(SettlementStep.ClientBlocked,ticket);
             if(r.ClientBorn<=0 || AutoTarget.ClientBirth(selected)!=r.ClientBorn)
-            {ClearSettlement();return 0;}
+            {ClearSettlement(SettlementStep.ClientIdentityChanged,ticket);return 0;}
             if(area!=r.Bounds){clientResult.Reset();r.Bounds=area;}
+            if(scene.PracticeSurface || scene.StrongDraft || scene.PickButtonAndHeader ||
+                scene.Cards.Count!=0 || scene.Partial!=null || f.CardLayout!=0 || f.Bench.Count!=0 ||
+                f.BenchSlots.Any(id=>id>0) || scene.Choices.Length!=0 || scene.LockedDraft)
+            {ClearSettlement(SettlementStep.ClientNewGame,ticket);return 0;}
+            int phase=MatchOutcome.ClientPhase(f);
+            if(phase==1){ClearSettlement(SettlementStep.ClientLeft,ticket);return 0;}
+            if(scene.PresentationOnly || scene.Status.Contains("冲突") || scene.Status.Contains("异常"))
+                return WaitForSummary(SettlementStep.ClientBlocked,ticket);
+            if(phase!=2)return WaitForSummary(SettlementStep.ClientTransition,ticket);
+            // The phase identifies layout only. The outcome reader still sees
+            // the entire verified frame, including any contradictory evidence.
             int result=clientResult.ObserveClient(f,now);
             if(result==1 || result==2)
             {
                 journal.Finish(result);
-                ClearSettlement();
-                TraceResult(SettlementStep.ClientAccepted,ticket);
+                ClearSettlement(SettlementStep.ClientAccepted,ticket);
                 TickArchive();
                 return 0;
             }
-            if(clientResult.Pending && r.Checks<3)
+            if(!clientResult.Pending)return WaitForSummary(SettlementStep.ClientUnclear,ticket);
+            if(r.Notice!=SettlementStep.ClientPending || r.NoticeTicket!=ticket)
             {
-                r.Checks++;
                 TraceResult(SettlementStep.ClientPending,ticket);
-                return CardContinuity.RetryMs;
+                r.Notice=SettlementStep.ClientPending;r.NoticeTicket=ticket;
             }
-            return 0;
+            if(r.Checks>=3)return 0;
+            r.Checks++;
+            return CardContinuity.RetryMs;
         }
 
         private void ArchiveHint()

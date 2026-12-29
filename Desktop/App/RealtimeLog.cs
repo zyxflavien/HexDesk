@@ -16,7 +16,8 @@ namespace HexDesk
     internal enum LogEvent { Enabled, Resumed, Bind, Unbind, Automatic, Pause, Focus, Blur, Moved,
         Waiting, Handoff, Restore, Reset, Overlay, Context, Scan, Exit, Settlement }
     internal enum SettlementStep { GamePending, GameAccepted, GameRejected, GameBlocked,
-        AwaitClient, ClientPending, ClientAccepted, ClientExpired, ClientClosed, Saved, Protected, WriteFailed }
+        AwaitClient, ClientPending, ClientAccepted, ClientExpired, ClientClosed, Saved, Protected, WriteFailed,
+        ClientTransition, ClientUnclear, ClientBlocked, ClientIdentityChanged, ClientLeft, ClientNewGame }
     internal enum LogReason { None, Manual, Changed, Expired, Hidden, Unconfirmed, Layout, Size, Moved, Blur,
         Waiting, Closed, Cancelled, Unreadable, NoOffer, Conflict, Unsupported, Timeout, Drop, Retry, Stop, Fault,
         Full, Partial, DealChanged, Draft, Shop, Owned }
@@ -31,7 +32,7 @@ namespace HexDesk
         NoTitle, WeakTitle, MissingColumns, Inconsistent, Partial, Approximate }
     // One optional summary on the existing scan. No gesture or input data.
     internal enum PickCheck { None, OfferReady, OfferUnclear, ContextBlocked, SceneBlocked,
-        Conflict, NoProof, PlayConfirmed, InventoryConfirmed }
+        Conflict, NoProof, PlayConfirmed, InventoryConfirmed, LayoutBlocked, StaleOffer }
     internal enum CardRetry { None, Hidden, Guarded, Recheck, Sustained, Partial, Read, RenderRejected }
 
     // Constructed only by an accepted logging ticket. These geometric counters
@@ -173,6 +174,7 @@ namespace HexDesk
         internal HudRead Portrait;
         internal InventoryState HudState;
         internal PickCheck PickStatus;
+        internal int ReadyCount;
         internal bool HudScanned,HudChecked,HudFirstProof;
         internal int HudRaw,HudAmbiguous,HudOffered,HudText,HudEvidence,HudAdded;
         internal int[] HudIds,HudCounts,HudDiagnostics,HudBeforeFilter;
@@ -222,7 +224,11 @@ namespace HexDesk
             fields["height"]=Height;
             fields["layout"]=Layout;
             if(Mode==LogMode.Automatic && PickStatus!=PickCheck.None && Enum.IsDefined(typeof(PickCheck),PickStatus))
+            {
                 fields["pickCheck"]=PickStatus.ToString();
+                if((Layout==3 || Layout==4) && (PickStatus==PickCheck.OfferReady || PickStatus==PickCheck.OfferUnclear))
+                    fields["pickReady"]=PickStatus==PickCheck.OfferReady && ReadyCount>=1 && ReadyCount<=Layout?ReadyCount:0;
+            }
             if(AutoRound && (Mode==LogMode.Automatic || Mode==LogMode.Manual || Mode==LogMode.Shortcut))
             {
                 if(Level>=1 && Level<=18)fields["level"]=Level;
@@ -663,7 +669,7 @@ namespace HexDesk
             return shop?.Shop.Choices?.Take(3).Select(c=>c.Id).ToArray();
         }
         private void LogScan(int ticket,LogMode mode,ScanFrame f,Scene result,LogReason outcome,
-            Rectangle requested,long start,int nextDelay,List<Strip> beforeDraft,PickCheck pickStatus=PickCheck.None)
+            Rectangle requested,long start,int nextDelay,List<Strip> beforeDraft,PickCheck pickStatus=PickCheck.None,int readyCount=0)
         {
             if(ticket==0 || log==null || log.Ticket!=ticket)return;
             long now=clock.ElapsedMilliseconds;
@@ -673,7 +679,7 @@ namespace HexDesk
             if(f!=null && result!=null)
             {
                 e.Width=f.Width;e.Height=f.Height;e.Layout=f.CardLayout;
-                e.PickStatus=pickStatus;
+                e.PickStatus=pickStatus;e.ReadyCount=readyCount;
                 e.Portrait=f.SelfRead;e.Source=f.SelfSource;
                 if(mode==LogMode.Automatic || mode==LogMode.Shortcut || mode==LogMode.Manual)
                 {

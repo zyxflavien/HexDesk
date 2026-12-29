@@ -118,6 +118,19 @@ namespace HexDesk
                 return hints.Where(id=>!exclude.Contains(id)).ToArray();
             }
         }
+        // Optional stricter matching can only narrow the current trusted batch.
+        internal int[] RecentHud(int[] held,Func<int,bool> ignored,long now)
+        {
+            if(held.Length==0 || held.Length>=Book.MaxOwned || waves.Count==0 || now<last ||
+                now-last>30000 || pending!=null || unclearTail || ImageOnly)return Array.Empty<int>();
+            var row=waves.Last();
+            if(!row.Trusted || row.Corrected || row.Resolved!=0 ||
+                row.Ids.Any(x=>held.Contains(x) || ignored(x)))return Array.Empty<int>();
+            var blocked=new HashSet<int>(waves.Take(waves.Count-1).SelectMany(w=>w.Ids)
+                .Concat(waves.SelectMany(w=>w.Retired)).Select(CardFusion.IconFamily));
+            return ScopeAt(held,ignored,now).Where(id=>Order(id)==waves.Count-1 &&
+                !blocked.Contains(CardFusion.IconFamily(id))).ToArray();
+        }
         // The entire history is a conflict check only. Build a disjoint set
         // per still-open wave, then share a single pixel pass across the sets.
         internal int[] Scope(int[] held,Func<int,bool> ignored)=>ScopeAt(held,ignored,-1);
@@ -564,7 +577,7 @@ namespace HexDesk
         {
             AutoScaleMode=AutoScaleMode.None;
             Font=Face();
-            Text="海斗助手  2.1.12";
+            Text="海斗助手  2.1.13";
             ShowIcon=false;
             BackColor=Night;
             ForeColor=Ink.Text;

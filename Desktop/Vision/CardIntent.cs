@@ -12,7 +12,7 @@ namespace HexDesk
         private enum Phase { Idle, WaitUp, Ready, Press, Ignore, Review }
         private const int FreshMs=1800, ReviewMs=5500, MaxPressMs=420, SampleGapMs=110;
         private Phase phase;
-        private int round, width, height, slot;
+        private int round, width, height, slot, readyMask, strictMask;
         private int[] ids, held;
         private double[] centers, titles;
         private long lastTime, lastStart, finished, sampled, pressed, released, refreshAt, barrier;
@@ -23,11 +23,21 @@ namespace HexDesk
         internal bool NeedsPoint => phase==Phase.Press || phase==Phase.Ignore;
         internal bool Wake { get; private set; }
         internal bool RefreshPending => refreshAt>=0;
+        internal int ReadyCount
+        {
+            get
+            {
+                if(!Armed || RefreshPending)return 0;
+                int count=0;
+                for(int bits=readyMask;bits!=0;bits&=bits-1)count++;
+                return count;
+            }
+        }
 
         internal void Reset()
         {
             phase=Phase.Idle;
-            round=width=height=0;
+            round=width=height=readyMask=strictMask=0;
             slot=-1;
             ids=held=null;
             centers=titles=null;
@@ -72,7 +82,7 @@ namespace HexDesk
         {
             if(x<0 || y<0 || x>=width || y>=height)return -1;
             for(int i=0;i<ids.Length;i++)
-                if(Math.Abs(x-centers[i])<.084*height &&
+                if((readyMask & (1<<i))!=0 && Math.Abs(x-centers[i])<.084*height &&
                     y>titles[i]-.136*height && y<titles[i]+.122*height)return i;
             return -1;
         }
@@ -175,33 +185,78 @@ namespace HexDesk
                 l.X>=0 && l.Y>=0 && l.Width>0 && l.Height>0 && l.Width<=f.Width-l.X && l.Height<=f.Height-l.Y);
         }
 
-        // VisionService can join a split dictionary title. Recheck the entire
-        // aligned run against the actual centre without substring matching.
-        private static bool LiteralTitle(ScanFrame f,SeenCard c)
+        // The native strip reader restores client pixels before merging into
+        // Lines. CardText is normally body text below this band. Never apply
+        // a second crop offset or search a paragraph for a title.
+        private static bool LiteralTitle(ScanFrame f,SeenCard c,bool repeat,out bool strict)
         {
+            strict=false;
             double h=f.Height,cx=c.X*f.Width,cy=c.TitleCenter*h;
-            var run=f.Lines.Where(l=>Math.Abs(l.Y+.5*l.Height-cy)<=.014*h &&
-                Math.Abs(l.X+.5*l.Width-cx)<=.14*h).OrderBy(l=>l.X).ToArray();
-            if(run.Length==0 || run.Length>12)return false;
+            string label=Key(c.Label);
+            var band=f.Lines.Concat(f.CardText).Where(l=>!string.IsNullOrWhiteSpace(l.Text) &&
+                Math.Abs(l.Y+.5*l.Height-cy)<=.014*h &&
+                Math.Abs(l.X+.5*l.Width-cx)<=.14*h).Take(25).ToArray();
+            if(band.Length==0 || band.Length>24 || label.Length==0)return false;
+            var run=new System.Collections.Generic.List<OcrLine>();
+            OcrLine whole=null;
+            bool thin=false;
+            foreach(var l in band.OrderByDescending(b=>b.Height))
+            {
+                if(l.Width<2 || l.Height>.039*h || Math.Abs(l.Y+.5*l.Height-cy)>.008*h)return false;
+                string token=Key(l.Text);
+                if(token==label)
+                {
+                    if(l.Width<.02*h || l.Width>.28*h || Math.Abs(l.X+.5*l.Width-cx)>.009*h)return false;
+                    if(l.Height<.011*h)
+                    {
+                        // Only a one-frame box-height rounding loss on the same
+                        // centred, full literal. This cannot renew itself.
+                        if(l.Height<.011*h-1 || Math.Abs(l.X+.5*l.Width-cx)>.003*h ||
+                            Math.Abs(l.Y+.5*l.Height-cy)>.003*h)return false;
+                        thin=true;
+                    }
+                    else whole=l;
+                    continue;
+                }
+                if(l.Height<.011*h)return false;
+                // Duplicate OCR of one fragment must overlap that same word.
+                if(run.Any(b=>Key(b.Text)==token &&
+                    Math.Abs(b.X+.5*b.Width-l.X-.5*l.Width)<.4*l.Height &&
+                    Math.Abs(b.Y+.5*b.Height-l.Y-.5*l.Height)<.4*l.Height &&
+                    Math.Min(b.X+b.Width,l.X+l.Width)-Math.Max(b.X,l.X)>=.65*Math.Max(b.Width,l.Width)))continue;
+                run.Add(l);
+            }
+            if(run.Count==0)
+            {
+                strict=whole!=null;
+                return strict || (thin && repeat);
+            }
+            // Even alongside an exact whole, a second reading must resolve
+            // completely to that same label, including punctuation.
+            if(run.Count>12)return false;
+            run.Sort((a,b)=>a.X.CompareTo(b.X));
             var first=run[0];
             int left=first.X,top=first.Y,right=left,bottom=top;
             var text=new StringBuilder();
             foreach(var l in run)
             {
-                if(l.Height<.011*h || l.Height>.039*h || l.Width<2 ||
-                    Math.Abs(l.Y+.5*l.Height-cy)>.008*h ||
-                    Math.Abs(l.Y+.5*l.Height-first.Y-.5*first.Height)>.48*Math.Min(first.Height,l.Height) ||
-                    l.X<right || l.X-right>.85*first.Height)return false;
+                int min=Math.Min(first.Height,l.Height);
+                if(Math.Abs(l.Y+.5*l.Height-first.Y-.5*first.Height)>.48*min ||
+                    Math.Max(first.Height,l.Height)>2*min ||
+                    l.X<right-.2*min || l.X-right>.85*first.Height ||
+                    l.X+l.Width<=right)return false;
                 right=l.X+l.Width;top=Math.Min(top,l.Y);bottom=Math.Max(bottom,l.Y+l.Height);
                 text.Append(Key(l.Text));
             }
-            return right-left>=.02*h && right-left<=.28*h && bottom-top<=.039*h &&
+            strict=right-left>=.02*h && right-left<=.28*h && bottom-top<=.039*h &&
                 Math.Abs((left+right)*.5-cx)<=.009*h && Math.Abs((top+bottom)*.5-cy)<=.008*h &&
-                text.ToString()==Key(c.Label);
+                text.ToString()==label;
+            return strict;
         }
 
         // exactOffer includes the caller's dictionary, identity and round checks.
-        // Independently bind every position to one literal title on this frame.
+        // Invalid geometry or a malformed source invalidates the whole row.
+        // Weak text or a rival icon vetoes only the corresponding target.
         private static bool ClearRow(ScanFrame f,Scene s,int[] owned)
         {
             int n=s.Cards.Count;
@@ -221,12 +276,32 @@ namespace HexDesk
                 {
                     if(icons==null || icons.Count>512 ||
                         icons.Any(x=>x.Key<=0 || !(x.Value>=0 && x.Value<=1)))return false;
-                    icons.TryGetValue(c.Id,out float own);
-                    if(icons.Any(x=>x.Key!=c.Id && x.Value>=.70f && x.Value>own+.10f))return false;
                 }
-                if(!LiteralTitle(f,c))return false;
             }
             return s.Cards.Max(c=>c.TitleCenter)-s.Cards.Min(c=>c.TitleCenter)<=.018;
+        }
+
+        private int Verify(ScanFrame f,Scene s,bool same,out int strict)
+        {
+            int n=s.Cards.Count,mask=0;
+            strict=0;
+            for(int i=0;i<n;i++)
+            {
+                var c=s.Cards[i];
+                if(f.IconScores.TryGetValue(n*10+i,out var icons))
+                {
+                    icons.TryGetValue(c.Id,out float own);
+                    if(icons.Any(x=>x.Key!=c.Id && x.Value>=.70f && x.Value>own+.10f))continue;
+                }
+                int bit=1<<i;
+                bool repeat=same && !RefreshPending && !Pending && (strictMask & bit)!=0 &&
+                    Math.Abs(c.X*f.Width-centers[i])<=.003*height &&
+                    Math.Abs(c.TitleCenter*height-titles[i])<=.003*height;
+                if(!LiteralTitle(f,c,repeat,out bool exact))continue;
+                if(exact)strict|=bit;
+                mask|=bit;
+            }
+            return mask;
         }
 
         private bool SameRow(ScanFrame f,Scene s)
@@ -340,6 +415,8 @@ namespace HexDesk
             {
                 if(!ClearRow(f,scene,owned)) { Stop(now);return 0; }
                 bool same=phase!=Phase.Idle && SameRow(f,scene);
+                int mask=Verify(f,scene,same,out int strict);
+                if(mask==0) { Stop(now);return 0; }
                 if(RefreshPending)
                 {
                     // A scan taken just after the reroll release can still show
@@ -354,6 +431,8 @@ namespace HexDesk
                     }
                     long up=phase==Phase.Ready?sampled:-1;
                     Arm(f,scene,round,owned);
+                    readyMask=mask;
+                    strictMask=strict;
                     if(up>=0)phase=Phase.Ready;
                     sampled=up;
                     lastTime=finished=now;
@@ -362,12 +441,15 @@ namespace HexDesk
                 }
                 if(Pending && start<=released)
                 {
-                    if(!same)Stop(now);
+                    if(!same || (mask & (1<<slot))==0)Stop(now);
                     else { finished=now;lastStart=start; }
                     return 0;
                 }
-                if(NeedsPoint && !same) { Stop(now);return 0; }
+                if((NeedsPoint && !same) || (phase==Phase.Press && (mask & (1<<slot))==0))
+                { Stop(now);return 0; }
                 if(!same || Pending)Arm(f,scene,round,owned);
+                readyMask=mask;
+                strictMask=strict;
                 lastTime=finished=now;
                 lastStart=start;
                 return 0;

@@ -973,6 +973,71 @@ namespace HexDesk
                     VerifyRow(pixels,stride,top,skip,offered,hits);
             }
 
+            // Recheck at most two ambiguous slots in a single observed row/grid.
+            // A held icon registers the layout, but must never win a new slot.
+            // Glyph and fill checks compete against the entire library before
+            // consulting the trusted offer, including older and unoffered shapes.
+            internal void VerifyRecent(IntPtr pixels,int stride,int top,int skip,HashSet<int> offered,
+                int[] held,int[] recent,List<Hit> hits)
+            {
+                if(FirstProof!=0 || offered==null || held==null || held.Length<1 || held.Length>=6 ||
+                    recent==null || recent.Length<1 || recent.Length>4 || hits.Count!=held.Length+1)return;
+                var previous=new HashSet<int>(held);
+                var current=new HashSet<int>(recent);
+                if(previous.Count!=held.Length || current.Count!=recent.Length || previous.Overlaps(current) ||
+                    !previous.IsSubsetOf(offered) || !current.IsSubsetOf(offered))return;
+                var seen=new HashSet<int>();
+                int missing=0;
+                foreach(var tile in hits)
+                {
+                    if(!seen.Add(tile.Prototype) || tile.Local || tile.GridVerified)return;
+                    if(tile.Id!=0)
+                    {
+                        if(!previous.Contains(tile.Id))return;
+                    }
+                    else if(++missing>2 || (tile.Reject!=2 && tile.Reject!=3))return;
+                }
+                if(missing==0 || missing==hits.Count)return;
+                int found=-1;
+                Hit proposal=default(Hit);
+                for(int i=0;i<hits.Count;i++)
+                {
+                    var a=hits[i];
+                    if(a.Id!=0)continue;
+                    if(a.Size<32 || a.Size>unit*.062 || a.Score<.93f)return;
+                    bool anchored=false;
+                    foreach(var b in hits)
+                    {
+                        if(b.Id==0 || b.Score<.95f || Math.Abs(b.Size-a.Size)>a.Size*.10)continue;
+                        int dx=Math.Abs(b.X-a.X),dy=Math.Abs(b.Y-a.Y);
+                        int gap=Math.Max(dx,dy);
+                        if(Math.Min(dx,dy)<=a.Size*.09 && gap>=a.Size*1.01 && gap<=a.Size*1.32)
+                            anchored=true;
+                    }
+                    if(!anchored)return;
+                    // A rejected old slot is not a rival for a new grant. It
+                    // still blocks a different interpretation of its own icon.
+                    if(Array.Exists(models[a.Prototype].Ids,previous.Contains))continue;
+                    int winner=VerifyGlyph(pixels,stride,top,skip,a);
+                    if(winner<0)winner=VerifyFill(pixels,stride,top,skip,a);
+                    if(winner<0)return;
+                    if(winner!=a.Prototype && (seen.Contains(winner) ||
+                        WasOffered(models[a.Prototype],offered)))return;
+                    if(Array.Exists(models[winner].Ids,previous.Contains))continue;
+                    int id=0;
+                    foreach(int key in models[winner].Ids)
+                    {
+                        if(!offered.Contains(key))continue;
+                        if(id!=0 || !current.Contains(key))return;
+                        id=key;
+                    }
+                    if(id==0 || found>=0)return;
+                    a.Id=id;a.Prototype=winner;a.Assisted=a.Local=true;
+                    found=i;proposal=a;
+                }
+                if(found>=0)hits[found]=proposal;
+            }
+
             // Only a previously observed, unresolved tile can be revisited.
             // An adjacent verified tile constrains registration, never identity.
             private void VerifyRow(IntPtr pixels,int stride,int top,int skip,HashSet<int> offered,List<Hit> hits)
@@ -1477,6 +1542,13 @@ namespace HexDesk
         internal static int[] Detect(IntPtr bgra,int width,int height,int stride,int[] offered,
             out int rawHits,out int ambiguous,out int[] diagnostics,int firstProof)
         {
+            return Detect(bgra,width,height,stride,offered,out rawHits,out ambiguous,out diagnostics,
+                firstProof,null,null);
+        }
+
+        internal static int[] Detect(IntPtr bgra,int width,int height,int stride,int[] offered,
+            out int rawHits,out int ambiguous,out int[] diagnostics,int firstProof,int[] held,int[] recent)
+        {
             diagnostics=new int[8];
             rawHits=ambiguous=0;
             if(bgra.ToInt64()<65536 || height<640 || height>4320 || width<height*1.33 ||
@@ -1497,6 +1569,8 @@ namespace HexDesk
                     region.FirstProof=firstProof;
                 var hits=new List<Hit>(8);
                 region.Scan(bgra,stride,top,skip,history,hits);
+                if(firstProof==0 && recent!=null && recent.Length!=0)
+                    region.VerifyRecent(bgra,stride,top,skip,history,held,recent,hits);
                 rawHits=hits.Count;
                 return Group(hits,diagnostics,out ambiguous);
             }

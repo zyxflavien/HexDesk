@@ -70,6 +70,7 @@ namespace HexDesk
         internal int[] HudBeforeFilter=Array.Empty<int>();
         internal HudFilter[] HudFilters=Array.Empty<HudFilter>();
         internal int[] HudDiagnostics=Array.Empty<int>();
+        internal int[] HudRecent=Array.Empty<int>();
         internal int[] HudKnown=Array.Empty<int>();
         internal int[] HudOffered=Array.Empty<int>(),HudIds=Array.Empty<int>(),HudCounts=Array.Empty<int>();
         internal int[] ItemVotes=Array.Empty<int>();
@@ -382,7 +383,7 @@ namespace HexDesk
             f.HudState=InventoryState.MissingPixels;
             f.HudRaw=f.HudAmbiguous=f.HudEvidence=f.HudAdded=f.HudText=0;
             f.HudFilters=Array.Empty<HudFilter>();f.HudBeforeFilter=Array.Empty<int>();
-            f.HudKnown=f.HudDiagnostics=f.HudOffered=f.HudIds=f.HudCounts=Array.Empty<int>();
+            f.HudRecent=f.HudKnown=f.HudDiagnostics=f.HudOffered=f.HudIds=f.HudCounts=Array.Empty<int>();
             f.ItemVotes=Array.Empty<int>(); f.ItemReasons=Array.Empty<ItemCheck>();
             f.HeldItems=f.HeldAugments=Array.Empty<int>();
             if (allowed==null || pixels==IntPtr.Zero || w<800 || h<480 || w>10000 || h>10000 ||
@@ -399,7 +400,7 @@ namespace HexDesk
                 // Known IDs help read old slots but cannot create new grants.
                 var keys=f.HudKnown.Length==0?f.HudOffered:f.HudOffered.Union(f.HudKnown).ToArray();
                 var cards=HudAugments.Detect(pixels,w,h,stride,keys,out raw,out ambiguous,out diagnostics,
-                    f.FirstOfferUntil>0 && f.HudKnown.Length==0?f.HudFirstProof:0);
+                    f.FirstOfferUntil>0 && f.HudKnown.Length==0?f.HudFirstProof:0,f.HudKnown,f.HudRecent);
                 if (!allowed(f)) return;
                 f.HeldItems=CheckIds(gear,6);
                 if(diagnostics!=null && diagnostics.Length==8 && diagnostics.All(n=>n>=0 && n<=64) &&

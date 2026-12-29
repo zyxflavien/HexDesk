@@ -66,8 +66,8 @@ if ($result.ExitCode -ne 0) { throw "安装检查失败，退出码 $($result.Ex
 - **自动接入**　先核对「设置 → 全自动」、暂停状态和目标是否在前台。曾关闭时会留下 `%LOCALAPPDATA%\HexDesk\Automatic.off`。通过界面恢复，勿删除用户偏好或修改安全设置。
 - **选人标签**　分别核对备战席 `benchLabels`、左侧已选 `sidebarLabels`、中央候选 `choiceLabels` 和布局更新 `draftUpdate`，并检查是否切窗、移动或缩放。浮窗可见不代表每一行标签都能显示。
 - **本人英雄**　「选人待核」是皮肤页英雄名与同帧左侧队伍核对后的临时结果，仅在内存中接续一次，不作为已确认身份写入日志。核对 `selfSource`、`skillSlots`、`selfConflict`。技能缺失时检查 `Desktop/out/assets/skills.bin`，缺少模板仍可用头像。遇到冲突让用户在本局手选，勿降低阈值或猜测结果。
-- **点击复核**　开启后仅在已核验的前台对局、身份轮次明确且卡面完整时短暂检查左键。实时日志的 `pickCheck` 为固定状态。`PlayConfirmed` 表示返回战斗后确认，`InventoryConfirmed` 表示由持有标记或底部识别确认。其他状态不能证明用户点过哪张卡。不要收集点击、位置或轨迹。
+- **点击复核**　开启后仅在已核验的前台对局、身份轮次明确且卡面完整时短暂检查左键。实时日志的 `pickCheck` 为固定状态。`LayoutBlocked` 表示布局未通过核验，`StaleOffer` 表示画面已过期。`OfferReady` 或 `OfferUnclear` 附带的 `pickReady` 是可确认的栏数，不能用来推断用户选了哪张卡。`PlayConfirmed` 表示返回战斗后确认，`InventoryConfirmed` 表示由持有标记或底部识别确认。其他状态不能证明用户点过哪张卡。不要收集点击、位置或轨迹。
 - **底部记卡**　查看 `hudReason`、`hudScanned` 和 `hudChecked`。调用比对不代表已有图标模板，默认安装可以核对已选文字。图标需另按 [DATA.md](DATA.md) 准备。`hudRawHits` 是初步命中数，`hudAmbiguous` 是未能区分的数量，`hudOffered` 是本局候选参考数量。`hudCandidates` 与 `hudVotes` 按顺序对应，`hudAdded` 表示当次实际新增数。撤销的卡本局不会再次自动记入。
 - **捕获黄框**　隐藏偏好默认开。用户主动开始识别或识别中开启该选项时，系统可能要求授权。关闭偏好保存在 `%LOCALAPPDATA%\HexDesk\Border.off`。不要代点、删文件或修改系统策略。
 - **自动复盘**　默认开，独立于实时日志，只保存在 `%LOCALAPPDATA%\HexDesk\Matches`。关闭标记为 `%LOCALAPPDATA%\HexDesk\AutoArchive.off`。安装和检查无需读取这两个位置。用户可在复盘页手动更正、补记和删除。
-- **胜负未确认**　提示用户让结算页留在前台片刻。局内有标题补读，赛后只对当前已核实且胜负未定的对局限时核对客户端总结页，最长 120 秒。仅在获准检查的日志时段内核对 `Settlement` 事件的 `step`。例如 `GameAccepted` 或 `ClientAccepted` 表示画面判定通过，`Saved` 表示保存成功，`Protected` 表示保留已有结果，`WriteFailed` 表示保存失败。窗口消失、退出游戏或缺少事件都不能判定胜负。
+- **胜负未确认**　提示用户让结算页留在前台片刻。局内有标题补读，赛后只对当前已核实且胜负未定的对局限时核对客户端总结页，最长 120 秒。仅在获准检查的日志时段内核对 `Settlement` 事件的 `step`。例如 `GameAccepted` 或 `ClientAccepted` 表示画面判定通过，`Saved` 表示保存成功，`Protected` 表示保留已有结果，`WriteFailed` 表示保存失败。`ClientTransition` 表示等待页面切换，`ClientLeft` 表示已离开结算，`ClientExpired` 表示等待超时。窗口消失、退出游戏或缺少事件都不能判定胜负。

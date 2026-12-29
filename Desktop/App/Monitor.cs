@@ -567,6 +567,14 @@ namespace HexDesk
                 return;
             }
             Rectangle actual;
+            // The input snapshot was created before the worker ran. Do not
+            // turn an expired batch or a manual change into a new vote.
+            if(frame.HudRecent.Length!=0 && (!frame.HudKnown.SequenceEqual(query.Owned) ||
+                !frame.HudRecent.SequenceEqual(offers.RecentHud(query.Owned,query.IgnoredHud,now))))
+            {
+                frame.HudChecked=false;
+                frame.HudState=InventoryState.Untrusted;
+            }
             if(frame.FirstOfferUntil!=0 && (frame.HudKnown.Length!=0 || frame.HudOffered.Length!=1 ||
                 frame.HudFirstProof!=frame.HudOffered[0] ||
                 FirstSlotPermission(frame.HudOffered,now)!=frame.FirstOfferUntil))
@@ -1030,7 +1038,7 @@ namespace HexDesk
                 return;
             }
             if(stage==1)ClientIdentity(window,AutoTarget.ClientBirth(window));
-            else if(receipt!=null)ClearSettlement();
+            else if(receipt!=null)ClearSettlement(SettlementStep.ClientNewGame);
             if(managedStage==stage && window.SameAs(target))
             {
                 ForgetCandidate();verifiedFront=true;
@@ -1606,6 +1614,7 @@ namespace HexDesk
             int clickTicket=clickEpoch;
             clickQueued=false;
             PickCheck pickStatus=PickCheck.None;
+            int readyCount=0;
             if(imported || manual || confirmSlot>=0)ResetClick();
             bool archivePartial=archiveEnabled && !imported && inFront && selected!=null &&
                 !selected.Synthetic && selected.MatchClient && managedStage!=1;
@@ -1628,6 +1637,7 @@ namespace HexDesk
             bool requestHud=!imported && HudArmed && start>=nextHud && (!CanRestore || start>=restoreGrace);
             var offered=requestHud?offers.ScopeAt(query.Owned,query.IgnoredHud,clock.ElapsedMilliseconds):Array.Empty<int>();
             var known=requestHud?query.Owned:Array.Empty<int>();
+            var recent=requestHud?offers.RecentHud(known,query.IgnoredHud,start):Array.Empty<int>();
             long firstUntil=requestHud?FirstSlotPermission(offered,start):0;
             if(requestHud) nextHud=start+1000;
             var claim=confirmSlot<0?null:offer;
@@ -1672,6 +1682,7 @@ namespace HexDesk
                             {input.HudState=InventoryState.Foreground;return false;}
                             if(firstUntil>0 && clock.ElapsedMilliseconds>firstUntil)return false;
                             input.HudOffered=offered;input.HudKnown=known;
+                            input.HudRecent=recent.Length>0 && checkedScene.Owned.All(known.Contains)?recent:Array.Empty<int>();
                             input.FirstOfferUntil=firstUntil;
                             input.HudFirstProof=firstUntil>0 ? offered[0] : 0;
                             return true;
@@ -1822,6 +1833,7 @@ namespace HexDesk
                     if(clickWindow!=null && !SameClickSession())ResetClick();
                     if(clickFrame && scene.Cards.Count!=0 && version==generation && clickTicket==clickEpoch)
                         pickStatus=ObserveClick(f,scene,response.pair??response.archivePair,currentBounds,start);
+                    if(pickStatus==PickCheck.OfferReady)readyCount=intent.ReadyCount;
                     if(!manual && confirmSlot<0 && !clientOnly && f.HudAdded>0)pickStatus=PickCheck.InventoryConfirmed;
                     bool full=ObserveDeal(f,scene,response.pair,currentBounds,clock.ElapsedMilliseconds,start);
                     if(full && !(Tracking && tracker.Hint.Contains("冲突")))RecordOffer(scene);
@@ -2008,7 +2020,7 @@ namespace HexDesk
                 if(!closing && logTicket!=0)
                 {
                     try { LogScan(logTicket,mode,accepted,observed,outcome,requested,start,
-                        automatic && version==generation?delay:0,beforeDraft,pickStatus); }
+                        automatic && version==generation?delay:0,beforeDraft,pickStatus,readyCount); }
                     catch(Exception) { Note(LogEvent.Scan,LogReason.Fault); }
                 }
             }
