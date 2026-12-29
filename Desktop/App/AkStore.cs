@@ -336,8 +336,75 @@ namespace HexDesk
             return (tier == All || tier == High) && Setting(s => s.Tier = tier);
         }
 
-        // Do not search the working directory, PATH, app aliases or downloaded
-        // trees. Accept CPython in a conventional system or per-user installation.
+        private static string NormalizeDir(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            string raw = path.Trim().Trim('"');
+            if (raw.Length == 0 || !Path.IsPathRooted(raw) || raw.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+            string full = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return full.Length >= 2 && full[1] == ':' ? full : null;
+        }
+        private static bool Under(string dir, string root)
+        {
+            string baseDir = NormalizeDir(root);
+            if (baseDir == null) return false;
+            return string.Equals(dir, baseDir, StringComparison.OrdinalIgnoreCase) ||
+                dir.StartsWith(baseDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        private static bool SafeExternalDir(string dir)
+        {
+            string cwd = NormalizeDir(Environment.CurrentDirectory);
+            if (cwd != null && string.Equals(dir, cwd, StringComparison.OrdinalIgnoreCase)) return false;
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var blocked = new[] {
+                app,
+                store,
+                Path.GetTempPath(),
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                string.IsNullOrEmpty(profile) ? null : Path.Combine(profile, "Downloads"),
+                string.IsNullOrEmpty(local) ? null : Path.Combine(local, "Microsoft", "WindowsApps")
+            };
+            if (blocked.Any(b => Under(dir, b))) return false;
+            string walk = dir;
+            string root = Path.GetPathRoot(dir);
+            while (!string.IsNullOrEmpty(walk) && !string.Equals(walk, root, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(walk + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase))
+            {
+                if ((File.GetAttributes(walk) & FileAttributes.ReparsePoint) != 0) return false;
+                walk = Path.GetDirectoryName(walk);
+            }
+            return true;
+        }
+        private static string TrustedPython(string rawDir, int? expectedMinor, bool external)
+        {
+            try
+            {
+                string dir = NormalizeDir(rawDir);
+                if (dir == null || !Directory.Exists(dir)) return null;
+                if (external && !SafeExternalDir(dir)) return null;
+                string exe = Path.Combine(dir, "python.exe");
+                string stdlib = Path.Combine(dir, "Lib", "os.py");
+                if (!File.Exists(exe) || !File.Exists(stdlib)) return null;
+                Plain(dir, true);
+                Plain(exe, false);
+                Plain(stdlib, false);
+                var version = FileVersionInfo.GetVersionInfo(exe);
+                int v = version.FileMinorPart;
+                if (version.CompanyName != "Python Software Foundation" || version.ProductName != "Python" ||
+                    version.FileMajorPart != 3 || (expectedMinor.HasValue ? v != expectedMinor.Value : (v < 10 || v > 19)))
+                    return null;
+                string dll = Path.Combine(dir, "python3" + v + ".dll");
+                if (!File.Exists(dll)) return null;
+                Plain(dll, false);
+                return exe;
+            }
+            catch (Exception) { return null; }
+        }
+
+        // Prefer conventional CPython installations, then fall back to a validated
+        // HEXDESK_PYTHON override or PATH entry (excluding CWD, temp, downloads,
+        // app aliases and reparse points).
         private static string Python()
         {
             try
@@ -353,16 +420,29 @@ namespace HexDesk
                     if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
                     for (int v = 19; v >= 9; --v)
                     {
-                        string dir = Path.Combine(root, "Python3" + v);
-                        string exe = Path.Combine(dir, "python.exe");
-                        if (!File.Exists(exe) || !File.Exists(Path.Combine(dir, "python3" + v + ".dll")) ||
-                            !File.Exists(Path.Combine(dir, "Lib", "os.py"))) continue;
-                        Plain(dir, true);
-                        Plain(exe, false);
-                        var version = FileVersionInfo.GetVersionInfo(exe);
-                        if (version.CompanyName != "Python Software Foundation" || version.ProductName != "Python" ||
-                            version.FileMajorPart != 3 || version.FileMinorPart != v) continue;
-                        return exe;
+                        string hit = TrustedPython(Path.Combine(root, "Python3" + v), v, false);
+                        if (hit != null) return hit;
+                    }
+                }
+                string custom = Environment.GetEnvironmentVariable("HEXDESK_PYTHON");
+                if (!string.IsNullOrWhiteSpace(custom))
+                {
+                    string trimmed = custom.Trim().Trim('"');
+                    string candidateDir = trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ?
+                        Path.GetDirectoryName(trimmed) : trimmed;
+                    string hit = TrustedPython(candidateDir, null, true);
+                    if (hit != null) return hit;
+                }
+                string pathEnv = Environment.GetEnvironmentVariable("PATH");
+                if (!string.IsNullOrEmpty(pathEnv))
+                {
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string entry in pathEnv.Split(Path.PathSeparator))
+                    {
+                        string dir = NormalizeDir(entry);
+                        if (dir == null || !seen.Add(dir)) continue;
+                        string hit = TrustedPython(dir, null, true);
+                        if (hit != null) return hit;
                     }
                 }
             }
